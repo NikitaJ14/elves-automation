@@ -1,0 +1,133 @@
+diff --git a/create_guest_image.sh b/create_guest_image.sh
+index 8a407e2e0cf5..d0657e596242 100755
+--- a/create_guest_image.sh
++++ b/create_guest_image.sh
+@@ -1,9 +1,11 @@
+ #!/bin/bash
+ 
+ default_image_url="https://cloud-images.ubuntu.com/resolute/20260823/resolute-server-cloudimg-amd64.img"
++openeuler_image_url="https://repo.openeuler.org/openEuler-24.03-LTS-SP4/virtual_machine_img/x86_64/openEuler-24.03-LTS-SP4-x86_64.qcow2.xz"
+ image_source=""
+ image_mode=""
+ disk_size="10G"
++disk_size_explicit=no
+ guest_root_password="${GUEST_ROOT_PASSWORD:-12345678}"
+ 
+ usage() {
+@@ -40,6 +42,12 @@ install_prereq() {
+             sudo apt-get update
+             sudo apt-get install -y libguestfs-tools seabios qemu-utils qemu-system-x86
+             ;;
++        openEuler|openeuler)
++            echo "Installing required packages on openEuler"
++            sudo dnf install -y \
++                guestfs-tools qemu-img qemu-kvm edk2-ovmf \
++                wget xz coreutils
++            ;;
+         rhel|centos)
+             echo "Installing required packages on RHEL/CentOS"
+             sudo yum install -y guestfs-tools seabios qemu-img qemu-kvm
+@@ -91,6 +99,7 @@ while [[ $# -gt 0 ]]; do
+         --disk-size)
+             [ -z "$2" ] && { echo "Error: --disk-size requires a value"; usage; exit 1; }
+             disk_size="$2"
++            disk_size_explicit=yes
+             shift 2
+             ;;
+         *)
+@@ -101,11 +110,65 @@ while [[ $# -gt 0 ]]; do
+     esac
+ done
+ if [ -z "$image_source" ]; then
+-    image_source="$default_image_url"
+-    image_mode="url"
++    detect_os
++    case "$OS" in
++        openEuler|openeuler)
++            image_source="$openeuler_image_url"
++            image_mode="openeuler-default"
++            if [ "$disk_size_explicit" = no ]; then
++                disk_size="40G"
++            fi
++            ;;
++        *)
++            image_source="$default_image_url"
++            image_mode="url"
++            ;;
++    esac
+ fi
+ 
+-if [ "$image_mode" = "url" ]; then
++if [ "$image_mode" = "openeuler-default" ]; then
++    for bin in wget xz sha256sum; do
++        if ! command -v "$bin" >/dev/null 2>&1; then
++            echo "Missing $bin. Installing openEuler prerequisites."
++            detect_os
++            install_prereq || exit 1
++            break
++        fi
++    done
++    archive=$(basename -- "$image_source")
++    image_file="${archive%.xz}"
++
++    (
++        work=$(mktemp -d) || exit 1
++        image_tmp=$(mktemp "./${image_file}.XXXXXX") || {
++            rm -rf -- "$work"
++            exit 1
++        }
++        trap 'rm -rf -- "$work"; rm -f -- "$image_tmp"' EXIT
++
++        echo "Downloading openEuler base image"
++        wget --timeout=20 --tries=3 \
++            -O "$work/$archive" "$image_source" || exit 1
++
++        echo "Downloading openEuler checksum"
++        wget --timeout=20 --tries=3 \
++            -O "$work/$archive.sha256sum" \
++            "$image_source.sha256sum" || exit 1
++
++        if ! (
++            cd "$work" &&
++            sha256sum --check "$archive.sha256sum"
++        ); then
++            echo "openEuler checksum verification failed."
++            exit 1
++        fi
++
++        echo "Extracting verified image to $image_file"
++        xz -dc -- "$work/$archive" > "$image_tmp" || exit 1
++        mv -f -- "$image_tmp" "$image_file" || exit 1
++    ) || exit 1
++
++elif [ "$image_mode" = "url" ]; then
+     image_url="$image_source"
+     image_file=$(basename "$image_url")
+     echo "Downloading image from $image_url"
+@@ -370,6 +433,7 @@ echo "Customizing image with virt-customize:"
+ 
+ if [ "$GUEST_FAMILY" = "rhel" ]; then
+     virt-customize -a "$image_file" \
++        --password-crypto sha512 \
+         --root-password "password:${guest_root_password}" \
+         --run-command '[ -f /etc/securetty ] && { grep -qxF ttyS0 /etc/securetty || echo ttyS0 >> /etc/securetty; }; true' \
+         --run-command 'sed -i "s/#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config; sed -i "s/#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config' \
+@@ -381,8 +445,16 @@ if [ "$GUEST_FAMILY" = "rhel" ]; then
+         --run-command "$disk_resize_cmd" \
+         --run-command 'ssh-keygen -A' \
+         --run-command 'systemctl enable sshd' \
+-        --run-command "if [ -e /usr/lib/grub/i386-pc/modinfo.sh ]; then grub2-install $GRUB_DISK; fi" \
+-        --run-command 'grub2-mkconfig -o /boot/grub2/grub.cfg'
++        --run-command "case '$GUEST_ID' in
++            openEuler|openeuler)
++                ;;
++            *)
++                if [ -e /usr/lib/grub/i386-pc/modinfo.sh ]; then
++                    grub2-install '$GRUB_DISK'
++                fi
++                grub2-mkconfig -o /boot/grub2/grub.cfg
++                ;;
++        esac"
+     rc=$?
+ else
+     virt-customize -a "$image_file" \

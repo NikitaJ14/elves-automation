@@ -1,0 +1,120 @@
+diff --git a/create_guest_image.sh b/create_guest_image.sh
+index 8a407e2e0cf5..e77a5b87a73e 100755
+--- a/create_guest_image.sh
++++ b/create_guest_image.sh
+@@ -1,6 +1,7 @@
+ #!/bin/bash
+ 
+ default_image_url="https://cloud-images.ubuntu.com/resolute/20260823/resolute-server-cloudimg-amd64.img"
++opencloudos_image_url="https://mirrors.opencloudos.tech/opencloudos/9.6/images/qcow2/x86_64/20261109.0/OpenCloudOS-GenericCloud-9.6-20261109.0.x86_64.qcow2"
+ image_source=""
+ image_mode=""
+ disk_size="10G"
+@@ -40,6 +41,12 @@ install_prereq() {
+             sudo apt-get update
+             sudo apt-get install -y libguestfs-tools seabios qemu-utils qemu-system-x86
+             ;;
++        opencloudos)
++            echo "Installing required packages on OpenCloudOS"
++            sudo dnf install -y \
++            guestfs-tools qemu-img qemu-system-x86-core \
++            edk2-ovmf wget xz coreutils ca-certificates
++            ;;
+         rhel|centos)
+             echo "Installing required packages on RHEL/CentOS"
+             sudo yum install -y guestfs-tools seabios qemu-img qemu-kvm
+@@ -101,11 +108,55 @@ while [[ $# -gt 0 ]]; do
+     esac
+ done
+ if [ -z "$image_source" ]; then
+-    image_source="$default_image_url"
+-    image_mode="url"
++    detect_os
++    case "$OS" in
++        opencloudos)
++            image_source="$opencloudos_image_url"
++            image_mode="opencloudos-default"
++            ;;
++        *)
++            image_source="$default_image_url"
++            image_mode="url"
++            ;;
++    esac
+ fi
+ 
+-if [ "$image_mode" = "url" ]; then
++if [ "$image_mode" = "opencloudos-default" ]; then
++    for bin in wget sha256sum; do
++        if ! command -v "$bin" >/dev/null 2>&1; then
++            detect_os
++            install_prereq || exit 1
++            break
++        fi
++    done
++
++    image_file=$(basename -- "$image_source")
++
++    (
++        work=$(mktemp -d) || exit 1
++        trap 'rm -rf -- "$work"' EXIT
++
++        echo "Downloading OpenCloudOS base image"
++        wget --timeout=20 --tries=3 \
++            -O "$work/$image_file" "$image_source" || exit 1
++
++        echo "Downloading OpenCloudOS checksum"
++        wget --timeout=20 --tries=3 \
++            -O "$work/$image_file.sha256" \
++            "$image_source.sha256" || exit 1
++
++        if ! (
++            cd "$work" &&
++            sha256sum --check "$image_file.sha256"
++        ); then
++            echo "OpenCloudOS checksum verification failed."
++            exit 1
++        fi
++
++        mv -f -- "$work/$image_file" "$image_file" || exit 1
++    ) || exit 1
++
++elif [ "$image_mode" = "url" ]; then
+     image_url="$image_source"
+     image_file=$(basename "$image_url")
+     echo "Downloading image from $image_url"
+@@ -165,7 +216,7 @@ if [ -z "$GUEST_ID" ]; then
+     exit 1
+ fi
+ case "$(printf '%s' "$GUEST_ID" | tr '[:upper:]' '[:lower:]')" in
+-    rhel|centos|rocky|almalinux|ol|fedora|openeuler) GUEST_FAMILY="rhel" ;;
++    rhel|centos|rocky|almalinux|ol|fedora|openeuler|opencloudos) GUEST_FAMILY="rhel" ;;
+     ubuntu|debian) GUEST_FAMILY="ubuntu" ;;
+     *)
+         _guest_id_like_rhel=0
+@@ -370,6 +421,7 @@ echo "Customizing image with virt-customize:"
+ 
+ if [ "$GUEST_FAMILY" = "rhel" ]; then
+     virt-customize -a "$image_file" \
++        --password-crypto sha512 \
+         --root-password "password:${guest_root_password}" \
+         --run-command '[ -f /etc/securetty ] && { grep -qxF ttyS0 /etc/securetty || echo ttyS0 >> /etc/securetty; }; true' \
+         --run-command 'sed -i "s/#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config; sed -i "s/#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config' \
+@@ -381,8 +433,16 @@ if [ "$GUEST_FAMILY" = "rhel" ]; then
+         --run-command "$disk_resize_cmd" \
+         --run-command 'ssh-keygen -A' \
+         --run-command 'systemctl enable sshd' \
+-        --run-command "if [ -e /usr/lib/grub/i386-pc/modinfo.sh ]; then grub2-install $GRUB_DISK; fi" \
+-        --run-command 'grub2-mkconfig -o /boot/grub2/grub.cfg'
++        --run-command "case '$GUEST_ID' in
++            opencloudos)
++                ;;
++            *)
++                if [ -e /usr/lib/grub/i386-pc/modinfo.sh ]; then
++                    grub2-install '$GRUB_DISK'
++                fi
++                grub2-mkconfig -o /boot/grub2/grub.cfg
++                ;;
++        esac"
+     rc=$?
+ else
+     virt-customize -a "$image_file" \

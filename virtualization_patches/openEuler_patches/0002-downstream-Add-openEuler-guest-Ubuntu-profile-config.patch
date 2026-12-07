@@ -1,0 +1,172 @@
+diff --git a/config/tests/guest/qemu/openEuler_elves.cfg b/config/tests/guest/qemu/openEuler_elves.cfg
+new file mode 100644
+index 000000000000..8857b306f999
+--- /dev/null
++++ b/config/tests/guest/qemu/openEuler_elves.cfg
+@@ -0,0 +1,166 @@
++include elves.cfg
++# The bridge ifname created on the host, which would be used for guest creation
++bridge=virbr0
++#Provide the qemu binary path
++qemu_binary = /usr/bin/qemu-system-x86_64
++
++#In case if you want to test the custom built Linux kernel,uncomment below and
++#provide with the right path.
++#kernel=bzImage
++#Make sure kernel_params points to the right root partition
++#kernel_params='root=/dev/vda rw console=ttyS0,115200n8 earlyprintk=ttyS0,115200 net.ifnames=0 biosdevname=0 movable_node swiotlb=65536'
++
++
++# The guest image name, use a absolute path here to specify your testing image
++# Note that the filename is image_name.image_format, if file patch is
++# /home/VT_BUILD/elves/noble-server-cloudimg-amd64.qcow2
++# then image_name and image_format would be:
++#image_name = /VT_BUILD/noble-server-cloudimg-amd64
++#image_format = qcow2
++# openEuler guest disk, used with the Ubuntu guest profile.
++image_name = /VT_BUILD/openEuler-24.03-LTS-SP4-x86_64
++image_format = qcow2
++
++username = root
++password = 12345678
++shell_prompt = "[\#\$]\s*$"
++grub_file = /boot/grub2/grub.cfg
++bios_path = /usr/share/edk2/ovmf/OVMF.fd
++
++
++#Test
++variants:
++    - guest_tests:
++       variants:
++            - cvm_boot:
++                #Before running cvm boot test make sure all SEV* related
++                #bios settings are done.
++                bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                auto_cpu_model = "no"
++                cpu_model = EPYC
++                only io-github-autotest-qemu.amd_cvm_boot.sev,io-github-autotest-qemu.amd_cvm_boot.seves,io-github-autotest-qemu.amd_cvm_boot.snp
++            - snp_attestation:
++                #Before running this test make sure all SEV* related
++                #bios settings are done.
++                bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                auto_cpu_model = "no"
++                cpu_model = EPYC
++                snp_measurement_required = yes
++                only io-github-autotest-qemu.snp_attestation.policy_default,io-github-autotest-qemu.snp_attestation.policy_debug
++            - test_snp_params_nosnp:
++                #Before running this test make sure all SEV* related
++                #bios settings are done.
++                bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                auto_cpu_model = "no"
++                cpu_model = EPYC
++                only io-github-autotest-qemu.test_snp_params.nosnp
++            - idlehlt:
++                #Before running this test make sure all SEV* related
++                #bios settings are done.
++                bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                auto_cpu_model = "no"
++                cpu_model = EPYC
++                only io-github-autotest-qemu.idlehlt
++            - cpu_model_test:
++                auto_cpu_model = no
++                cpu_model = EPYC
++                #Optionally, update the path below to use OVMF.
++                #bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                only io-github-autotest-qemu.x86_cpu_model.EPYC-Turin,io-github-autotest-qemu.x86_cpu_model.EPYC-Genoa,io-github-autotest-qemu.x86_cpu_model.EPYC-Milan
++            - kdump_test:
++                #This test would evaluate kdump and kexec.
++                bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                main_vm = "vm1"
++                auto_cpu_model = "no"
++                cpu_model = EPYC
++                kdump_cfg_path="/etc/default/kdump-tools"
++                vmcore_path = /var/crash/
++                mem = 2048
++                virtio_dev_iommu_platform = on
++                virtio_dev_disable_legacy = on
++                module_status = Y y 1
++                shutdown_method = shell
++                vms = "vm1"
++                reboot_pattern_vm1 = "reboot: Restarting system"
++                #Kernel parameters are intentionally left blank to override global settings
++                kernel =
++                kernel_params =
++                variants:
++                    - normal:
++                        only io-github-autotest-qemu.kdump.one_vm.basic.normal.default
++                    - sev:
++                        secure_guest_type_vm1 = "sev"
++                        only io-github-autotest-qemu.kdump.one_vm.basic.sev.default
++                    - sev_es:
++                        secure_guest_type_vm1 = "sev_es"
++                        only io-github-autotest-qemu.kdump.one_vm.basic.sev_es.default
++                    - sev_snp:
++                        secure_guest_type_vm1 = "snp"
++                        only io-github-autotest-qemu.kdump.one_vm.basic.sev_snp.default
++            - segmented_rmp:
++                bios_path = /usr/share/edk2/ovmf/OVMF.fd
++                auto_cpu_model = "no"
++                cpu_model = EPYC
++                only io-github-autotest-qemu.segmented_rmp_validation
++            - iommu_guest_boot:
++                # Update pci_device with host PCI device/s for passthrough to the guest
++                # enabling IOMMU functionality validation.
++                # eg. pci_device = "0000:01:00.0"
++                # Note: Without a PCI device input, the guest will still boot, but the
++                # test won't exercise the IOMMU.
++                pci_device = ""
++                variants:
++                    - vfio_pci_passthrough:
++                        only io-github-autotest-qemu.vfio_pci_passthrough
++                    - iommu_non_accelerated_guest_mode:
++                        only io-github-autotest-qemu.iommu_guest_mode.apic.vcpu_254,io-github-autotest-qemu.iommu_guest_mode.x2apic_ext_apic_id.vcpu_512,io-github-autotest-qemu.iommu_guest_mode.x2apic_emul_intel_iommu.vcpu_512
++                    - iommu_accelerated_guest_mode:
++                        only io-github-autotest-qemu.iommu_accelerated_guest_mode.avic.vcpu_254,io-github-autotest-qemu.iommu_accelerated_guest_mode.x2avic_ext_apic_id.vcpu_512,io-github-autotest-qemu.iommu_accelerated_guest_mode.x2avic_emul_intel_iommu.vcpu_512
++                    - emulated_amd_iommu_wo_passthrough:
++                        # Below 'pci_device = ""' is to test emulated amd-iommu with no pci device input for passthrough to guest. Do not update.
++                        pci_device = ""
++                        #To test emulated AMD IOMMU in default mode, boot the guest with iommu=pt intremap=on. Specify kernel and kernel_params at the top of the cfg, then uncomment the section below to append the required guest kernel cmdline options.
++                        #kernel_params = "${kernel_params} iommu=pt intremap=on"
++                        only io-github-autotest-qemu.emulated_amd_iommu.x2apic_emul_amd_iommu.vcpu_512.no_passthrough,io-github-autotest-qemu.emulated_amd_iommu.x2avic_emul_amd_iommu.vcpu_512.no_passthrough
++                    - emulated_amd_iommu_dma_remap_w_passthrough:
++                        #To test emulated AMD IOMMU with dma and interrupt remapping enabled, boot the guest with iommu=nopt intremap=on. Specify kernel and kernel_params at the top of the cfg, then uncomment the section below to append the required guest kernel cmdline options.
++                        #kernel_params = "${kernel_params} iommu=nopt intremap=on"
++                        only io-github-autotest-qemu.emulated_amd_iommu_dmar_intr.x2apic.dma_remap_enabled.xtsup_enabled.intremap_enabled.vcpu_512.passthrough,io-github-autotest-qemu.emulated_amd_iommu_dmar_intr.x2avic.dma_remap_enabled.xtsup_enabled.intremap_enabled.vcpu_512.passthrough
++                    - 4k_vcpus_support:
++                        variants:
++                            - vcpus_768:
++                                only io-github-autotest-qemu.iommu_accelerated_guest_mode.x2avic_ext_apic_id.vcpu_768,io-github-autotest-qemu.iommu_accelerated_guest_mode.x2avic_emul_intel_iommu.vcpu_768,io-github-autotest-qemu.emulated_amd_iommu.x2avic_emul_amd_iommu.vcpu_768.passthrough
++                            #x2avic with 4096 vCPUs test is commented due to expected high guest login time with large number of vCPUs; x2avic with 768 vCPUs are sufficient for 4K functional testing. Uncomment if needed.
++                            #- vcpu_4096:
++                            #    mem = 128G
++                            #    login_timeout = 3600
++                            #    only io-github-autotest-qemu.iommu_accelerated_guest_mode.x2avic_ext_apic_id.vcpu_4096,io-github-autotest-qemu.iommu_accelerated_guest_mode.x2avic_emul_intel_iommu.vcpu_4096,io-github-autotest-qemu.emulated_amd_iommu.x2avic_emul_amd_iommu.vcpu_4096.passthrough
++            - live_migration:
++                # Update pci_device with the host Mellanox ConnectX-7 PCI device to pass through to the guest.
++                # Example:
++                #   $ lspci | grep -i mellanox
++                #   Output: 71:00.0 Ethernet controller: Mellanox Technologies MT2910 Family [ConnectX-7]
++                #   e.g. pci_device = "0000:71:00.0"
++                #
++                # This test currently supports live migration either with a Mellanox ConnectX-7 device
++                # or without PCI device passthrough.
++                pci_device = ""
++                variants:
++                    - live_migration_with_iommu_dirty_tracking:
++                        only io-github-autotest-qemu.iommu_guest_live_migration.x2apic.ext_apic_id.vcpu_256.with_passthrough.iommu_dirty_tracking
++                    - live_migration_with_device_dirty_tracking:
++                        only io-github-autotest-qemu.iommu_guest_live_migration.x2apic.ext_apic_id.vcpu_256.with_passthrough.device_dirty_tracking
++            - guest_srso:
++                # This ensures the guest sees all available host mitigations by using
++                # host passthrough.
++                auto_cpu_model = "no"
++                cpu_model = host
++                # We do not run SRSO selftest on the guest since the performance counters
++                # are not reliable yet on the KVM. So we run only sysfs test for now.
++                avocado_repo_path = "https://github.com/AMDESE/avocado.git"
++                avocado_repo_branch = "103lts_elves_fork"
++                avocadotestrepo = "https://github.com/AMDESE/avocado-misc-tests.git"
++                avocadotestbranch = "AMD_elves"
++                avocadomux = "kernel/srso_mitigation.py.data/srso_mitigation.yaml"
++                avocadotest = "kernel/srso_mitigation.py:SRSOTest.test_sysfs"
++                only io-github-autotest-qemu.avocado_guest.srso

@@ -1,0 +1,147 @@
+diff --git a/create_guest_image.sh b/create_guest_image.sh
+index 8a407e2..d322647 100755
+--- a/create_guest_image.sh
++++ b/create_guest_image.sh
+@@ -1,9 +1,14 @@
+ #!/bin/bash
+ 
+ default_image_url="https://cloud-images.ubuntu.com/resolute/20260823/resolute-server-cloudimg-amd64.img"
++anolis_image_urls=(
++    "https://mirror.nju.edu.cn/anolis/23.5/isos/GA/x86_64/AnolisOS-23.5-x86_64.qcow2"
++    "https://mirrors.openanolis.cn/anolis/23.5/isos/GA/x86_64/AnolisOS-23.5-x86_64.qcow2"
++)
+ image_source=""
+ image_mode=""
+ disk_size="10G"
++disk_size_explicit=no
+ guest_root_password="${GUEST_ROOT_PASSWORD:-12345678}"
+ 
+ usage() {
+@@ -40,6 +45,12 @@ install_prereq() {
+             sudo apt-get update
+             sudo apt-get install -y libguestfs-tools seabios qemu-utils qemu-system-x86
+             ;;
++        anolis)
++            echo "Installing required packages on Anolis OS"
++            sudo dnf install -y \
++                guestfs-tools qemu-img qemu-system-x86-core \
++                edk2-ovmf wget curl xz coreutils ca-certificates
++            ;;
+         rhel|centos)
+             echo "Installing required packages on RHEL/CentOS"
+             sudo yum install -y guestfs-tools seabios qemu-img qemu-kvm
+@@ -91,6 +102,7 @@ while [[ $# -gt 0 ]]; do
+         --disk-size)
+             [ -z "$2" ] && { echo "Error: --disk-size requires a value"; usage; exit 1; }
+             disk_size="$2"
++            disk_size_explicit=yes
+             shift 2
+             ;;
+         *)
+@@ -101,11 +113,63 @@ while [[ $# -gt 0 ]]; do
+     esac
+ done
+ if [ -z "$image_source" ]; then
+-    image_source="$default_image_url"
+-    image_mode="url"
++    detect_os
++    case "$OS" in
++        anolis)
++            image_source="${anolis_image_urls[0]}"
++            image_mode="anolis-default"
++            if [ "$disk_size_explicit" = no ]; then
++                disk_size="20G"
++            fi
++            ;;
++        *)
++            image_source="$default_image_url"
++            image_mode="url"
++            ;;
++    esac
+ fi
+ 
+-if [ "$image_mode" = "url" ]; then
++if [ "$image_mode" = "anolis-default" ]; then
++    for bin in wget sha256sum; do
++        if ! command -v "$bin" >/dev/null 2>&1; then
++            detect_os
++            install_prereq || exit 1
++            break
++        fi
++    done
++
++    image_file="AnolisOS-guest-x86_64.qcow2"
++
++    (
++        work=$(mktemp -d) || exit 1
++        trap 'rm -rf -- "$work"' EXIT
++
++        for url in "${anolis_image_urls[@]}"; do
++            base_name=$(basename -- "$url")
++            echo "Downloading Anolis base image from $url"
++
++            if wget --timeout=20 --tries=2 \
++                    -O "$work/$base_name" "$url" &&
++               wget --timeout=20 --tries=2 \
++                    -O "$work/$base_name.sha256sum" "$url.sha256sum" &&
++               (
++                   cd "$work" &&
++                   sha256sum --check "$base_name.sha256sum"
++               ); then
++                mv -f -- "$work/$base_name" "$image_file" || exit 1
++                echo "Verified Anolis image downloaded."
++                exit 0
++            fi
++
++            echo "Download or checksum verification failed; trying next mirror."
++            rm -f -- "$work/$base_name" "$work/$base_name.sha256sum"
++        done
++
++        echo "All Anolis image sources failed." >&2
++        exit 1
++    ) || exit 1
++
++elif [ "$image_mode" = "url" ]; then
+     image_url="$image_source"
+     image_file=$(basename "$image_url")
+     echo "Downloading image from $image_url"
+@@ -166,6 +230,7 @@ if [ -z "$GUEST_ID" ]; then
+ fi
+ case "$(printf '%s' "$GUEST_ID" | tr '[:upper:]' '[:lower:]')" in
+     rhel|centos|rocky|almalinux|ol|fedora|openeuler) GUEST_FAMILY="rhel" ;;
++    anolis) GUEST_FAMILY="rhel" ;;
+     ubuntu|debian) GUEST_FAMILY="ubuntu" ;;
+     *)
+         _guest_id_like_rhel=0
+@@ -370,9 +435,12 @@ echo "Customizing image with virt-customize:"
+ 
+ if [ "$GUEST_FAMILY" = "rhel" ]; then
+     virt-customize -a "$image_file" \
++        --password-crypto sha512 \
+         --root-password "password:${guest_root_password}" \
+         --run-command '[ -f /etc/securetty ] && { grep -qxF ttyS0 /etc/securetty || echo ttyS0 >> /etc/securetty; }; true' \
+         --run-command 'sed -i "s/#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config; sed -i "s/#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config' \
++        --run-command "if [ '$GUEST_ID' = anolis ]; then sed -i 's|http://mirrors.openanolis.cn/anolis/|https://mirror.nju.edu.cn/anolis/|g; s|https://mirrors.openanolis.cn/anolis/|https://mirror.nju.edu.cn/anolis/|g' /etc/yum.repos.d/AnolisOS*.repo; fi" \
++        --run-command "if [ '$GUEST_ID' = anolis ]; then grubby --update-kernel=ALL --remove-args='rhgb quiet' --args='console=tty0 console=ttyS0,115200n8' && systemctl enable serial-getty@ttyS0.service; fi" \
+         --run-command 'for pkg in cloud-init kdump-utils; do rpm -q "$pkg" >/dev/null 2>&1 && dnf -y remove "$pkg" 2>/dev/null; done; true' \
+         --install openssh-server,cloud-utils-growpart,NetworkManager \
+         --copy-in guest_network_rhel.nmconnection:/etc/NetworkManager/system-connections/ \
+@@ -381,8 +449,16 @@ if [ "$GUEST_FAMILY" = "rhel" ]; then
+         --run-command "$disk_resize_cmd" \
+         --run-command 'ssh-keygen -A' \
+         --run-command 'systemctl enable sshd' \
+-        --run-command "if [ -e /usr/lib/grub/i386-pc/modinfo.sh ]; then grub2-install $GRUB_DISK; fi" \
+-        --run-command 'grub2-mkconfig -o /boot/grub2/grub.cfg'
++        --run-command "case '$GUEST_ID' in
++            anolis)
++                ;;
++            *)
++                if [ -e /usr/lib/grub/i386-pc/modinfo.sh ]; then
++                    grub2-install '$GRUB_DISK'
++                fi
++                grub2-mkconfig -o /boot/grub2/grub.cfg
++                ;;
++        esac"
+     rc=$?
+ else
+     virt-customize -a "$image_file" \

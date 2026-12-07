@@ -1,0 +1,3655 @@
+pipeline {
+
+    agent none
+
+    parameters {
+
+        choice(
+            name: 'TEST_SCOPE',
+            choices: ['BOTH', 'BASE-ONLY', 'UPSTREAM-ONLY', 'REFRESH-ONLY'],
+            description: 'BOTH tests both kernels. BASE-ONLY tests the base kernel. UPSTREAM-ONLY tests the upstream kernel. REFRESH-ONLY does nothing: it uses no node and ends in a few seconds, and it only makes Jenkins reload the pipeline so new parameters and changes appear on the next run.'
+        )
+
+        choice(
+            name: 'NODE',
+            choices: [
+                '99fc_genoa',
+                '9b0c_turin',
+                '9b5e_genoa',
+                '9dee_turin',
+                '9f6e_genoa',
+                '9f8e_turin',
+                'milan',
+                'mohan_euler510',
+                'titanite_genoa',
+                'venice-hostos'
+            ],
+            description: 'Jenkins node where both kernels are built, booted, and tested. When the name contains _, the text after _ is the platform used in the log file names. Otherwise the whole node name is used.'
+        )
+
+        choice(
+            name: 'BASE_KERNEL_REPO',
+            choices: [
+                'https://atomgit.com/openeuler/kernel.git',
+                'https://gitee.com/anolis/cloud-kernel.git',
+                'https://github.com/openvelinux/kernel.git',
+                'https://gitee.com/OpenCloudOS/OpenCloudOS-Kernel.git'
+            ],
+            description: 'Base kernel repository from the ELVES downstream README. Documented branches: openEuler OLK-6.6, Anolis devel-6.6, veLinux v6.6.95.ve.3, OpenCloudOS linux-6.6/devel.'
+        )
+
+        string(
+            name: 'BASE_KERNEL_BRANCH_OR_TAG',
+            defaultValue: 'OLK-6.6',
+            description: 'Branch or tag of the selected base repository. Required when building. Leave this empty when BASE_KERNEL_VMLINUZ is set. Examples: OLK-6.6, devel-6.6, v6.6.95.ve.3, linux-6.6/devel.'
+        )
+
+        string(
+            name: 'BASE_KERNEL_COMMIT',
+            defaultValue: '',
+            description: 'Optional commit on that base branch or tag. Leave this empty to build the branch or tag head.'
+        )
+
+        string(
+            name: 'BASE_KERNEL_VMLINUZ',
+            defaultValue: '',
+            description: 'Optional filename of a kernel already installed in /boot, for example vmlinuz-6.6.102-manual. Leave this empty to clone and build the selected base repository.'
+        )
+
+        string(
+            name: 'UPSTREAM_KERNEL_REPO',
+            defaultValue: 'https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git',
+            description: 'Git URL of the upstream kernel'
+        )
+
+        string(
+            name: 'UPSTREAM_KERNEL_BRANCH_OR_TAG',
+            defaultValue: 'v7.2',
+            description: 'Branch or tag of the upstream kernel repository. Required when building. Leave this empty when UPSTREAM_KERNEL_VMLINUZ is set. Example: v7.2.3.'
+        )
+
+        string(
+            name: 'UPSTREAM_KERNEL_COMMIT',
+            defaultValue: '',
+            description: 'Optional commit on that upstream branch or tag. Leave this empty to build the branch or tag head.'
+        )
+
+        string(
+            name: 'UPSTREAM_KERNEL_VMLINUZ',
+            defaultValue: '',
+            description: 'Optional filename of a kernel already installed in /boot, for example vmlinuz-7.2.0-rc6-htest2. Leave this empty to clone and build the selected upstream repository.'
+        )
+
+        choice(
+            name: 'USE_CUSTOM_CONFIG',
+            choices: ['NO', 'YES'],
+            description: 'NO builds each kernel from its usual starting config (distro defconfig, or the running host config). YES builds each kernel that is cloned and built from /home/amd/kernel.config on the selected node, for both the base and the upstream kernel. The script still disables the trusted-key, BTF, Netronome, histogram trigger and SXE options, sets LOCALVERSION, and enables any missing required option (KVM, KVM_AMD, VHOST_NET, VFIO_PCI and others); every change to your file is printed in the log. The first 8 characters of the file sha256 are added to the kernel release name, for example 7.2.3-58e7295c-stable-upstream-cfg1a2b3c4d, so a changed file is always built and installed as a separate kernel. The build fails if the file is missing. Ignored when BASE_KERNEL_VMLINUZ or UPSTREAM_KERNEL_VMLINUZ is set.'
+        )
+
+        string(
+            name: 'ELVES_REPO',
+            defaultValue: 'https://github.com/AMDESE/elves.git',
+            description: 'ELVES Git URL. An existing /home/amd/elves checkout is updated and switched to the selected branch or tag.'
+        )
+
+        string(
+            name: 'ELVES_BRANCH_OR_TAG',
+            defaultValue: 'downstream',
+            description: 'ELVES branch or tag to use. A branch is checked out and updated with git pull --ff-only. A tag is checked out exactly and is not pulled. Example tags: elves_09_2026, elves_09_2026_downstream.'
+        )
+
+        choice(
+            name: 'APPLY_ELVES_PATCHES',
+            choices: ['NO', 'YES'],
+            description: 'YES applies the host distribution patches after the ELVES checkout. Anolis uses /home/amd/virtualization_patches/Anolis_patches. veLinux uses /home/amd/virtualization_patches/veLinux_patches. openEuler uses /home/amd/virtualization_patches/openEuler_patches. OpenCloudOS uses /home/amd/virtualization_patches/OpenCloudOS_patches. Ubuntu keeps the selected branch or tag unchanged. Those patches apply to downstream, elves_09_2026, and elves_09_2026_downstream. NO uses the selected branch or tag unchanged.'
+        )
+
+        booleanParam(
+            name: 'REBUILD_GUEST_IMAGE',
+            defaultValue: false,
+            description: 'OFF reuses the guest image in /home/amd/elves when it is valid, and adds the host kernel modules only when the image does not already have them. ON deletes the image and builds a new one from the downloaded base image.'
+        )
+
+        string(
+            name: 'GUEST_OS',
+            defaultValue: '',
+            description: 'Optional guest OS name passed to ELVES as --guest-os. Leave empty to use the default for the node distro: Ubuntu uses the host version (for example 26.04-server.x86_64). Anolis, veLinux, openEuler and OpenCloudOS use 26.04-server.x86_64. If you enter a value, it is used for whichever distro the selected node runs.'
+        )
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '20'))
+        disableConcurrentBuilds()
+        skipDefaultCheckout()
+    }
+
+    stages {
+        stage('Run') {
+            steps {
+                script {
+                    def scope = params.TEST_SCOPE?.trim()
+                    if (!scope) {
+                        scope = 'BOTH'
+                    }
+                    if (scope == 'REFRESH-ONLY') {
+                        echo 'REFRESH-ONLY: the pipeline definition was reloaded. Nothing was run and no node was used.'
+                        currentBuild.description = 'REFRESH-ONLY: nothing was run'
+                        return
+                    }
+                    if (!(scope == 'BOTH' || scope == 'BASE-ONLY' || scope == 'UPSTREAM-ONLY')) {
+                        error('TEST_SCOPE must be BOTH, BASE-ONLY, UPSTREAM-ONLY, or REFRESH-ONLY.')
+                    }
+                    echo "TEST_SCOPE: ${scope}"
+
+                    if (!params.ELVES_REPO?.trim() || !params.ELVES_BRANCH_OR_TAG?.trim()) {
+                        error('ELVES_REPO and ELVES_BRANCH_OR_TAG are required.')
+                    }
+                    def baseCommit = params.BASE_KERNEL_COMMIT?.trim() ?: ''
+                    def upstreamCommit = params.UPSTREAM_KERNEL_COMMIT?.trim() ?: ''
+                    def baseBranch = params.BASE_KERNEL_BRANCH_OR_TAG?.trim() ?: ''
+                    def upstreamBranch = params.UPSTREAM_KERNEL_BRANCH_OR_TAG?.trim() ?: ''
+                    def baseImage = params.BASE_KERNEL_VMLINUZ?.trim() ?: ''
+                    def upstreamImage = params.UPSTREAM_KERNEL_VMLINUZ?.trim() ?: ''
+                    // A manual kernel is not from the repo, so its names use a label instead of the repo URL.
+                    def baseRepo = baseImage ? "https://manual/${baseImage}" : params.BASE_KERNEL_REPO?.trim()
+                    def upstreamRepo = upstreamImage ? "https://manual/${upstreamImage}" : params.UPSTREAM_KERNEL_REPO?.trim()
+                    if (scope == 'BOTH' || scope == 'BASE-ONLY') {
+                        if (!params.BASE_KERNEL_REPO?.trim()) {
+                            error('BASE_KERNEL_REPO is required.')
+                        }
+                        if (!baseImage && !baseBranch) {
+                            error('BASE_KERNEL_BRANCH_OR_TAG is required when BASE_KERNEL_VMLINUZ is empty.')
+                        }
+                    }
+                    if (scope == 'BOTH' || scope == 'UPSTREAM-ONLY') {
+                        if (!params.UPSTREAM_KERNEL_REPO?.trim()) {
+                            error('UPSTREAM_KERNEL_REPO is required.')
+                        }
+                        if (!upstreamImage && !upstreamBranch) {
+                            error('UPSTREAM_KERNEL_BRANCH_OR_TAG is required when UPSTREAM_KERNEL_VMLINUZ is empty.')
+                        }
+                    }
+
+                    installDependencies()
+
+                    if (scope == 'BOTH' || scope == 'BASE-ONLY') {
+                        if (baseImage) {
+                            useManualKernel('base kernel', baseRepo, baseBranch, 'base', baseImage)
+                            skipStage('Clone and prepare base kernel', 'BASE_KERNEL_VMLINUZ is set, so the installed kernel is used')
+                            skipStage('Build and install base kernel', 'BASE_KERNEL_VMLINUZ is set, so the installed kernel is used')
+                        } else {
+                            skipStage('Use existing base kernel', 'BASE_KERNEL_VMLINUZ is empty, so the kernel is cloned and built')
+                            cloneKernel('base kernel', params.BASE_KERNEL_REPO.trim(), baseBranch, 'base', baseCommit)
+                            prepareKernel('base kernel', params.BASE_KERNEL_REPO.trim(), baseBranch, 'base', baseCommit)
+                        }
+                        setDefaultKernel('base kernel', 'base', baseRepo)
+                        rebootKernel('base kernel', 'base', baseRepo)
+                        runElves('base kernel', 'BASE_VIRT_LOG', 'base', baseRepo)
+                    } else {
+                        skipKernelSlot('base kernel', 'BASE_VIRT_LOG', "TEST_SCOPE is ${scope}")
+                    }
+
+                    if (scope == 'BOTH' || scope == 'UPSTREAM-ONLY') {
+                        if (upstreamImage) {
+                            useManualKernel('upstream kernel', upstreamRepo, upstreamBranch, 'upstream', upstreamImage)
+                            skipStage('Clone and prepare upstream kernel', 'UPSTREAM_KERNEL_VMLINUZ is set, so the installed kernel is used')
+                            skipStage('Build and install upstream kernel', 'UPSTREAM_KERNEL_VMLINUZ is set, so the installed kernel is used')
+                        } else {
+                            skipStage('Use existing upstream kernel', 'UPSTREAM_KERNEL_VMLINUZ is empty, so the kernel is cloned and built')
+                            cloneKernel('upstream kernel', params.UPSTREAM_KERNEL_REPO.trim(), upstreamBranch, 'upstream', upstreamCommit)
+                            prepareKernel('upstream kernel', params.UPSTREAM_KERNEL_REPO.trim(), upstreamBranch, 'upstream', upstreamCommit)
+                        }
+                        setDefaultKernel('upstream kernel', 'upstream', upstreamRepo)
+                        rebootKernel('upstream kernel', 'upstream', upstreamRepo)
+                        runElves('upstream kernel', 'UPSTREAM_VIRT_LOG', 'upstream', upstreamRepo)
+                    } else {
+                        skipKernelSlot('upstream kernel', 'UPSTREAM_VIRT_LOG', "TEST_SCOPE is ${scope}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Every run shows the same stages. A stage that does not apply is shown as skipped, with the reason in its log.
+def markStageSkipped(String stageName) {
+    try {
+        org.jenkinsci.plugins.pipeline.modeldefinition.Utils.markStageSkippedForConditional(stageName)
+    } catch (Throwable e) {
+        echo "Note: Jenkins could not mark '${stageName}' as skipped (${e.message}). The SKIPPED line in the log still applies."
+    }
+}
+
+def skipStage(String stageName, String reason) {
+    stage(stageName) {
+        echo "SKIPPED: ${reason}"
+        markStageSkipped(stageName)
+    }
+}
+
+// A shell step that decides to skip writes this marker file; the stage is then shown as skipped.
+def finishSkippableStage(String stageName, String skipMarker) {
+    if (fileExists(skipMarker)) {
+        sh "rm -f '${skipMarker}'"
+        markStageSkipped(stageName)
+    }
+}
+
+def skipKernelSlot(def kernelTitle, String virtLogName, String reason) {
+    def names = [
+        "Use existing ${kernelTitle}",
+        "Clone and prepare ${kernelTitle}",
+        "Build and install ${kernelTitle}",
+        "Set ${kernelTitle} for one boot",
+        "Reboot ${kernelTitle}",
+        "Prepare ELVES for ${kernelTitle}",
+        "Prepare Guest Kernel for ${kernelTitle}",
+        "Avocado Setup for ${kernelTitle}",
+        "Create Guest Image for ${kernelTitle}",
+        "Prepare Guest Image for ${kernelTitle}",
+        "Verify Guest Boot for ${kernelTitle}",
+        "Run ELVES Virtualization on ${kernelTitle}",
+        virtLogName,
+        "${kernelTitle} Excel Report"
+    ]
+    for (name in names) {
+        skipStage(name.toString(), reason)
+    }
+}
+
+def installDependencies() {
+    stage('Install Dependencies') {
+        node(params.NODE) {
+            sh '''#!/bin/bash
+                if [ "$(id -u)" -eq 0 ]; then
+                    sudo() {
+                        while [ "$#" -gt 0 ]; do
+                            case "$1" in
+                                *=*)
+                                    export "$1"
+                                    shift
+                                    ;;
+                                -*)
+                                    shift
+                                    ;;
+                                *)
+                                    break
+                                    ;;
+                            esac
+                        done
+                        "$@"
+                    }
+                fi
+                set -e
+                set -o pipefail
+
+                if [ -f /etc/os-release ]; then
+                    . /etc/os-release
+                else
+                    echo "ERROR: Cannot detect operating system."
+                    exit 1
+                fi
+                OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                    OS_ID=velinux
+                fi
+                echo "Detected OS: ${NAME} (${OS_ID})"
+
+                if [ "${OS_ID}" = "ubuntu" ] || [ "${OS_ID}" = "debian" ] || [ "${OS_ID}" = "velinux" ]; then
+                    PKG_MGR=apt
+                elif command -v dnf >/dev/null 2>&1; then
+                    PKG_MGR=dnf
+                elif command -v yum >/dev/null 2>&1; then
+                    PKG_MGR=yum
+                else
+                    echo "ERROR: ${OS_ID} has no apt, dnf, or yum."
+                    exit 1
+                fi
+                echo "Package manager: ${PKG_MGR}"
+
+                echo "========================================"
+                echo "     Installing build packages"
+                echo "========================================"
+
+                if [ "${PKG_MGR}" = "apt" ]; then
+                    sudo apt-get update
+                    sudo apt-get install -y \
+                        git make fakeroot build-essential ncurses-dev xz-utils \
+                        libssl-dev bc flex libelf-dev bison \
+                        libncurses-dev dwarves rsync cpio debhelper python3 kmod
+                else
+                    sudo "${PKG_MGR}" install -y \
+                        elfutils-devel bc dwarves qemu libvirt gcc git vim time \
+                        gcc-c++ kernel-devel perl make numactl openssl openssl-devel \
+                        libmpc mpfr ncurses-devel bison tar rsync libstdc++-devel \
+                        libtool flex zlib zlib-devel elfutils-libelf-devel \
+                        createrepo rpm-build rpmdevtools
+                fi
+            '''
+        }
+    }
+}
+
+def useManualKernel(def kernelTitle, String repo, String branch, String slot, String imageName) {
+    stage("Use existing ${kernelTitle}") {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_REPO=${repo}",
+                "KERNEL_BRANCH=${branch}",
+                "KERNEL_SLOT=${slot}",
+                "KERNEL_IMAGE=${imageName}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    set -o pipefail
+
+                    DETAILS_DIR="/home/amd/kernel_build_details"
+                    sudo mkdir -p "${DETAILS_DIR}"
+                    sudo chmod 755 "${DETAILS_DIR}"
+
+                    checkout_name() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local repo="${url##*/}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        printf '%s-%s' "${owner}" "${repo}"
+                    }
+
+                    IMAGE="${KERNEL_IMAGE}"
+                    case "${IMAGE}" in
+                        /boot/vmlinuz-*)
+                            IMAGE="${IMAGE#/boot/}"
+                            ;;
+                        vmlinuz-*)
+                            ;;
+                        *)
+                            echo "ERROR: enter only the kernel image filename, for example vmlinuz-7.2.0-rc6-htest2"
+                            exit 1
+                            ;;
+                    esac
+                    case "${IMAGE}" in
+                        */*)
+                            echo "ERROR: ${KERNEL_IMAGE} is not a kernel image filename."
+                            exit 1
+                            ;;
+                    esac
+
+                    VMLINUZ="/boot/${IMAGE}"
+                    KREL="${IMAGE#vmlinuz-}"
+                    if [ -z "${KREL}" ]; then
+                        echo "ERROR: could not read the kernel release from ${IMAGE}"
+                        exit 1
+                    fi
+                    if [ ! -f "${VMLINUZ}" ]; then
+                        echo "ERROR: ${VMLINUZ} was not found."
+                        exit 1
+                    fi
+                    if [ ! -d "/lib/modules/${KREL}" ]; then
+                        echo "ERROR: kernel modules are not installed: /lib/modules/${KREL}"
+                        exit 1
+                    fi
+                    if [ -f "/boot/initramfs-${KREL}.img" ]; then
+                        INITRD="/boot/initramfs-${KREL}.img"
+                    elif [ -f "/boot/initrd.img-${KREL}" ]; then
+                        INITRD="/boot/initrd.img-${KREL}"
+                    else
+                        echo "ERROR: matching initramfs was not found for ${KREL}"
+                        echo "Expected /boot/initramfs-${KREL}.img or /boot/initrd.img-${KREL}"
+                        exit 1
+                    fi
+
+                    DETAILS="${DETAILS_DIR}/$(checkout_name "${KERNEL_REPO}").state"
+                    sudo tee "${DETAILS}" >/dev/null <<EOF
+SAVED_REPO='${KERNEL_REPO}'
+SAVED_BRANCH='${KERNEL_BRANCH}'
+SAVED_COMMIT='manual'
+CONFIGURED_COMMIT=''
+SAVED_KERNELRELEASE='${KREL}'
+SAVED_SRC=''
+SAVED_MANUAL='1'
+EOF
+                    sudo chmod 644 "${DETAILS}"
+
+                    echo "========================================"
+                    echo "     Use existing ${KERNEL_SLOT} kernel"
+                    echo "========================================"
+                    echo "Kernel image: ${VMLINUZ}"
+                    echo "Initramfs:    ${INITRD}"
+                    echo "Modules:      /lib/modules/${KREL}"
+                    echo "Build record: ${DETAILS}"
+                    echo "Skipping clone, configuration, and build."
+                '''
+            }
+        }
+    }
+}
+
+def cloneKernel(def kernelTitle, String repo, String branch, String slot, String commit) {
+    def stageName = "Clone and prepare ${kernelTitle}".toString()
+    def skipMarker = ".stage-skipped-${slot}-clone".toString()
+    stage(stageName) {
+        node(params.NODE) {
+            sh "rm -f '${skipMarker}'"
+            withEnv([
+                "KERNEL_REPO=${repo}",
+                "KERNEL_BRANCH=${branch}",
+                "KERNEL_SLOT=${slot}",
+                "KERNEL_COMMIT=${commit}",
+                "USE_CUSTOM_CONFIG=${params.USE_CUSTOM_CONFIG ?: 'NO'}",
+                "SKIP_MARKER=${skipMarker}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    set -o pipefail
+
+                    REQUIRED_OPTIONS="BLK_DEV_NVME XFS_FS EXT4_FS BLK_DEV_DM KVM KVM_AMD VHOST_NET TUN BRIDGE VFIO_PCI"
+                    DETAILS_DIR="/home/amd/kernel_build_details"
+                    sudo mkdir -p "${DETAILS_DIR}"
+                    sudo chmod 755 "${DETAILS_DIR}"
+
+                    normalize_repo() {
+                        local u="$1"
+                        u="${u%/}"
+                        u="${u%.git}"
+                        printf '%s' "${u}"
+                    }
+
+                    checkout_name() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local repo="${url##*/}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        printf '%s-%s' "${owner}" "${repo}"
+                    }
+
+                    repo_owner() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        owner="$(printf '%s' "${owner}" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
+                        printf '%s' "${owner}"
+                    }
+
+                    kernel_in_grub() {
+                        local krel="$1"
+                        local vmlinuz="/boot/vmlinuz-${krel}"
+                        local cfg grubbin=""
+                        if [ ! -f "${vmlinuz}" ]; then
+                            echo "Kernel image is not on disk: ${vmlinuz}"
+                            return 1
+                        fi
+                        if command -v grubby >/dev/null 2>&1; then
+                            grubbin=grubby
+                        elif [ -x /usr/sbin/grubby ]; then
+                            grubbin=/usr/sbin/grubby
+                        fi
+                        if [ -n "${grubbin}" ]; then
+                            if sudo "${grubbin}" --info=ALL | grep -F "${vmlinuz}" >/dev/null; then
+                                echo "GRUB entry found for ${vmlinuz}"
+                                return 0
+                            fi
+                            echo "No grubby entry for ${vmlinuz}"
+                            return 1
+                        fi
+                        for cfg in /boot/grub2/grub.cfg /boot/grub/grub.cfg; do
+                            if [ -f "${cfg}" ] && sudo grep -F "${krel}" "${cfg}" >/dev/null; then
+                                echo "GRUB entry found in ${cfg} for ${krel}"
+                                return 0
+                            fi
+                        done
+                        echo "No GRUB entry found for ${krel}"
+                        return 1
+                    }
+
+                    kernel_installed() {
+                        local krel="$1"
+                        if [ -z "${krel}" ] || [ ! -f "/boot/vmlinuz-${krel}" ]; then
+                            return 1
+                        fi
+                        if [ ! -d "/lib/modules/${krel}" ]; then
+                            echo "Kernel modules are not installed: /lib/modules/${krel}"
+                            return 1
+                        fi
+                        kernel_in_grub "${krel}"
+                    }
+
+                    commit_record() {
+                        printf '%s/%s-%s%s.state' "${DETAILS_DIR}" "$(checkout_name "${KERNEL_REPO}")" "$1" "${CFG_TAG:-}"
+                    }
+
+                    write_record() {
+                        local dest="$1"
+                        sudo tee "${dest}" >/dev/null <<EOF
+SAVED_REPO='${2}'
+SAVED_BRANCH='${3}'
+SAVED_COMMIT='${4}'
+CONFIGURED_COMMIT='${5}'
+SAVED_KERNELRELEASE='${6}'
+SAVED_SRC='${7}'
+SAVED_CFG='${8:-none}'
+SAVED_MANUAL='0'
+EOF
+                        sudo chmod 644 "${dest}"
+                    }
+
+                    publish_record() {
+                        local record
+                        record="$(commit_record "${4}")"
+                        write_record "${record}" "$@"
+                        write_record "${ACTIVE_DETAILS}" "$@"
+                        echo "Commit record: ${record}"
+                        echo "Active record: ${ACTIVE_DETAILS}"
+                    }
+
+                    record_matches() {
+                        [ "${SAVED_MANUAL:-0}" != "1" ] \
+                            && [ "$(normalize_repo "${SAVED_REPO:-}")" = "$(normalize_repo "${KERNEL_REPO}")" ] \
+                            && [ "${SAVED_BRANCH:-}" = "${KERNEL_BRANCH}" ] \
+                            && [ "${SAVED_COMMIT:-}" = "${COMMIT}" ] \
+                            && [ "${SAVED_CFG:-none}" = "${CFG_HASH}" ] \
+                            && kernel_installed "${SAVED_KERNELRELEASE:-}"
+                    }
+
+                    find_existing() {
+                        local want d origin
+                        want="$(normalize_repo "$1")"
+                        shopt -s nullglob
+                        for d in /home/amd/*; do
+                            [ -d "${d}/.git" ] || continue
+                            origin="$(git -c safe.directory="${d}" -C "${d}" remote get-url origin 2>/dev/null || true)"
+                            if [ -n "${origin}" ] && [ "$(normalize_repo "${origin}")" = "${want}" ]; then
+                                printf '%s' "${d}"
+                                return 0
+                            fi
+                        done
+                        return 1
+                    }
+
+                    repo_git() {
+                        git -c safe.directory="${SRC}" -C "${SRC}" "$@"
+                    }
+
+                    ACTIVE_DETAILS="${DETAILS_DIR}/$(checkout_name "${KERNEL_REPO}").state"
+                    DETAILS="${ACTIVE_DETAILS}"
+                    OWNER="$(repo_owner "${KERNEL_REPO}")"
+                    if [ -z "${OWNER}" ]; then
+                        echo "ERROR: could not derive a repository owner from ${KERNEL_REPO}"
+                        exit 1
+                    fi
+
+                    CUSTOM_CONFIG_FILE=/home/amd/kernel.config
+                    CFG_HASH=none
+                    CFG_TAG=""
+                    if [ "${USE_CUSTOM_CONFIG:-NO}" = "YES" ]; then
+                        if [ ! -s "${CUSTOM_CONFIG_FILE}" ]; then
+                            echo "ERROR: USE_CUSTOM_CONFIG is YES but ${CUSTOM_CONFIG_FILE} is missing or empty on this node."
+                            exit 1
+                        fi
+                        CFG_HASH="$(sha256sum "${CUSTOM_CONFIG_FILE}" | cut -c1-8)"
+                        CFG_TAG="-cfg${CFG_HASH}"
+                    fi
+
+                    echo "========================================"
+                    echo "     Clone and prepare ${KERNEL_SLOT} kernel"
+                    echo "========================================"
+                    echo "Repository: ${KERNEL_REPO}"
+                    echo "Ref:        ${KERNEL_BRANCH}"
+                    echo "Search path: /home/amd"
+                    echo "Active record: ${ACTIVE_DETAILS}"
+                    if [ "${USE_CUSTOM_CONFIG:-NO}" = "YES" ]; then
+                        echo "Custom config: ${CUSTOM_CONFIG_FILE}"
+                        echo "Custom config sha256: $(sha256sum "${CUSTOM_CONFIG_FILE}" | cut -d' ' -f1)"
+                        echo "Kernel release tag: ${CFG_TAG}"
+                    else
+                        echo "Custom config: not used"
+                    fi
+
+                    export GIT_TERMINAL_PROMPT=0
+                    REF_KIND=""
+                    REF_COMMIT="$(git ls-remote "${KERNEL_REPO}" "refs/heads/${KERNEL_BRANCH}" | awk 'NR==1 { print $1 }')"
+                    if [ -n "${REF_COMMIT}" ]; then
+                        REF_KIND=branch
+                    else
+                        REF_COMMIT="$(git ls-remote "${KERNEL_REPO}" "refs/tags/${KERNEL_BRANCH}^{}" | awk 'NR==1 { print $1 }')"
+                        if [ -z "${REF_COMMIT}" ]; then
+                            REF_COMMIT="$(git ls-remote "${KERNEL_REPO}" "refs/tags/${KERNEL_BRANCH}" | awk 'NR==1 { print $1 }')"
+                        fi
+                        if [ -n "${REF_COMMIT}" ]; then
+                            REF_KIND=tag
+                        fi
+                    fi
+                    if [ -z "${REF_COMMIT}" ]; then
+                        echo "ERROR: branch or tag ${KERNEL_BRANCH} was not found in ${KERNEL_REPO}"
+                        exit 1
+                    fi
+                    echo "Ref type: ${REF_KIND}"
+                    echo "Ref commit: ${REF_COMMIT}"
+
+                    if SRC="$(find_existing "${KERNEL_REPO}")"; then
+                        echo "Repository already present: ${SRC}"
+                    else
+                        SRC="/home/amd/$(checkout_name "${KERNEL_REPO}")"
+                        if [ -e "${SRC}" ]; then
+                            echo "ERROR: ${SRC} exists and is not this git repository."
+                            exit 1
+                        fi
+                        echo "Cloning into ${SRC}"
+                        sudo git clone --branch "${KERNEL_BRANCH}" "${KERNEL_REPO}" "${SRC}"
+                        sudo chown -R "$(id -u):$(id -g)" "${SRC}"
+                    fi
+
+                    case "${SRC}" in
+                        /home/amd/*) ;;
+                        *)
+                            echo "ERROR: refusing to use ${SRC}"
+                            exit 1
+                            ;;
+                    esac
+
+                    sudo chown -R "$(id -u):$(id -g)" "${SRC}"
+                    repo_git remote set-url origin "${KERNEL_REPO}"
+                    if [ -f "${SRC}/.git/shallow" ]; then
+                        echo "Updating shallow clone to full history."
+                        repo_git fetch --unshallow --tags --force origin
+                    else
+                        repo_git fetch --tags --force origin
+                    fi
+                    if [ "${REF_KIND}" = "branch" ]; then
+                        repo_git checkout -B "${KERNEL_BRANCH}" "origin/${KERNEL_BRANCH}"
+                        repo_git pull --ff-only origin "${KERNEL_BRANCH}"
+                    else
+                        repo_git checkout -f "${REF_COMMIT}"
+                    fi
+
+                    REQUESTED_COMMIT="$(printf '%s' "${KERNEL_COMMIT:-}" | tr -d '[:space:]')"
+                    if [ -z "${REQUESTED_COMMIT}" ]; then
+                        COMMIT="$(repo_git rev-parse HEAD)"
+                        echo "Commit input is empty. Using ${REF_KIND} head: ${COMMIT}"
+                    else
+                        echo "Requested commit: ${REQUESTED_COMMIT}"
+                        if ! COMMIT="$(repo_git rev-parse --verify "${REQUESTED_COMMIT}^{commit}" 2>/dev/null)"; then
+                            repo_git fetch origin "${REQUESTED_COMMIT}" || true
+                            COMMIT="$(repo_git rev-parse --verify "${REQUESTED_COMMIT}^{commit}" 2>/dev/null || true)"
+                        fi
+                        if [ -z "${COMMIT}" ]; then
+                            echo "ERROR: commit ${REQUESTED_COMMIT} was not found in ${KERNEL_REPO}."
+                            exit 1
+                        fi
+                        if [ "${REF_KIND}" = "branch" ]; then
+                            if ! repo_git merge-base --is-ancestor "${COMMIT}" "origin/${KERNEL_BRANCH}"; then
+                                echo "ERROR: commit ${COMMIT} is not contained in branch ${KERNEL_BRANCH}."
+                                exit 1
+                            fi
+                        elif [ "${COMMIT}" != "${REF_COMMIT}" ]; then
+                            echo "ERROR: tag ${KERNEL_BRANCH} points to ${REF_COMMIT}, not ${COMMIT}."
+                            exit 1
+                        fi
+                        repo_git checkout -f "${COMMIT}"
+                        echo "Checked out commit: ${COMMIT}"
+                    fi
+                    if [ "$(repo_git rev-parse HEAD)" != "${COMMIT}" ]; then
+                        echo "ERROR: repository HEAD does not match ${COMMIT}"
+                        exit 1
+                    fi
+
+                    COMMIT_RECORD="$(commit_record "${COMMIT}")"
+                    REUSED_RELEASE=""
+                    for RECORD_FILE in "${COMMIT_RECORD}" "${ACTIVE_DETAILS}" "${SRC}.state"; do
+                        if [ ! -f "${RECORD_FILE}" ]; then
+                            continue
+                        fi
+                        unset SAVED_REPO SAVED_BRANCH SAVED_COMMIT CONFIGURED_COMMIT SAVED_KERNELRELEASE SAVED_SRC SAVED_CFG SAVED_MANUAL
+                        # shellcheck disable=SC1090
+                        . "${RECORD_FILE}"
+                        if record_matches; then
+                            REUSED_RELEASE="${SAVED_KERNELRELEASE}"
+                            break
+                        fi
+                    done
+                    if [ -n "${REUSED_RELEASE}" ]; then
+                        publish_record "${KERNEL_REPO}" "${KERNEL_BRANCH}" "${COMMIT}" "${COMMIT}" "${REUSED_RELEASE}" "${SRC}" "${CFG_HASH}"
+                        echo "Kernel ${REUSED_RELEASE} is already installed for commit ${COMMIT}."
+                        echo "Skipping source preparation."
+                        echo "SKIPPED: the kernel is already installed for this commit, so nothing is prepared."
+                        : > "${WORKSPACE}/${SKIP_MARKER}"
+                        exit 0
+                    fi
+
+                    repo_git clean -fdx
+                    SHORT_COMMIT="$(repo_git rev-parse --short=8 HEAD)"
+                    echo "Kernel name suffix: -${SHORT_COMMIT}-${OWNER}-${KERNEL_SLOT}${CFG_TAG}"
+
+                    cd "${SRC}"
+                    HOST_CFG="/boot/config-$(uname -r)"
+                    seed_from_host() {
+                        if [ -f "${HOST_CFG}" ]; then
+                            cp "${HOST_CFG}" .config
+                            echo "Starting config: ${HOST_CFG}"
+                        elif [ -f /proc/config.gz ]; then
+                            zcat /proc/config.gz > .config
+                            echo "Starting config: /proc/config.gz"
+                        else
+                            make defconfig
+                            echo "Starting config: make defconfig"
+                        fi
+                    }
+
+                    if [ "${USE_CUSTOM_CONFIG:-NO}" = "YES" ]; then
+                        cp "${CUSTOM_CONFIG_FILE}" .config
+                        echo "Starting config: ${CUSTOM_CONFIG_FILE} (custom config)"
+                    elif [ -d anolis/configs ] && make anolis_defconfig; then
+                        echo "Starting config: make anolis_defconfig"
+                    elif { [ -f arch/x86/configs/openeuler_defconfig ] || grep -q '^openeuler_defconfig:' scripts/kconfig/Makefile 2>/dev/null; } && make openeuler_defconfig; then
+                        echo "Starting config: make openeuler_defconfig"
+                    elif { [ -f tencent.config ] || [ -f arch/x86/configs/tencent.config ]; } && make tencentconfig; then
+                        echo "Starting config: make tencentconfig"
+                    else
+                        seed_from_host
+                    fi
+
+                    echo "Disabling trusted keys, revocation keys, BTF, Netronome, histogram triggers, and unused SXE drivers"
+                    ./scripts/config --disable SYSTEM_TRUSTED_KEYS
+                    ./scripts/config --disable SYSTEM_REVOCATION_KEYS
+                    ./scripts/config --set-str SYSTEM_TRUSTED_KEYS ""
+                    ./scripts/config --set-str SYSTEM_REVOCATION_KEYS ""
+                    ./scripts/config --disable DEBUG_INFO_BTF
+                    ./scripts/config --disable NET_VENDOR_NETRONOME
+                    ./scripts/config --disable HIST_TRIGGERS
+                    ./scripts/config --disable SXE
+                    ./scripts/config --disable SXE_VF
+                    ./scripts/config --disable SXE2
+                    ./scripts/config --disable SXE2_VF
+                    echo "LOCALVERSION=-${SHORT_COMMIT}-${OWNER}-${KERNEL_SLOT}${CFG_TAG}"
+                    ./scripts/config --set-str LOCALVERSION "-${SHORT_COMMIT}-${OWNER}-${KERNEL_SLOT}${CFG_TAG}"
+                    ./scripts/config --disable LOCALVERSION_AUTO
+
+                    for opt in ${REQUIRED_OPTIONS}; do
+                        if grep -Eq "^CONFIG_${opt}=(y|m)$" .config; then
+                            grep -E "^CONFIG_${opt}=" .config
+                        else
+                            echo "Enabling CONFIG_${opt}"
+                            ./scripts/config --enable "${opt}"
+                        fi
+                    done
+
+                    make olddefconfig
+
+                    missing=""
+                    for opt in ${REQUIRED_OPTIONS}; do
+                        if ! grep -Eq "^CONFIG_${opt}=(y|m)$" .config; then
+                            missing="${missing} CONFIG_${opt}"
+                        fi
+                    done
+                    if [ -n "${missing}" ]; then
+                        echo "ERROR: required options are still disabled:${missing}"
+                        exit 1
+                    fi
+                    grep -E '^CONFIG_LOCALVERSION=' .config
+                    if [ "${USE_CUSTOM_CONFIG:-NO}" = "YES" ]; then
+                        echo "Options changed by the script compared with ${CUSTOM_CONFIG_FILE}:"
+                        CHANGED=0
+                        for opt in SYSTEM_TRUSTED_KEYS SYSTEM_REVOCATION_KEYS DEBUG_INFO_BTF NET_VENDOR_NETRONOME HIST_TRIGGERS SXE SXE_VF SXE2 SXE2_VF LOCALVERSION LOCALVERSION_AUTO ${REQUIRED_OPTIONS}; do
+                            BEFORE="$(grep -E "^(CONFIG_${opt}=|# CONFIG_${opt} is not set)" "${CUSTOM_CONFIG_FILE}" | head -n 1 || true)"
+                            AFTER="$(grep -E "^(CONFIG_${opt}=|# CONFIG_${opt} is not set)" .config | head -n 1 || true)"
+                            if [ "${BEFORE}" != "${AFTER}" ]; then
+                                echo "  ${opt}: ${BEFORE:-<not in file>}  ->  ${AFTER:-<not in config>}"
+                                CHANGED=$((CHANGED + 1))
+                            fi
+                        done
+                        echo "  (${CHANGED} option(s) differ)"
+                    fi
+                    publish_record "${KERNEL_REPO}" "${KERNEL_BRANCH}" "${COMMIT}" "${COMMIT}" "" "${SRC}" "${CFG_HASH}"
+                    echo "Configured ${SRC}"
+                '''
+                finishSkippableStage(stageName, skipMarker)
+            }
+        }
+    }
+}
+
+def prepareKernel(def kernelTitle, String repo, String branch, String slot, String commit) {
+    def stageName = "Build and install ${kernelTitle}".toString()
+    def skipMarker = ".stage-skipped-${slot}-build".toString()
+    stage(stageName) {
+        node(params.NODE) {
+            sh "rm -f '${skipMarker}'"
+            withEnv([
+                "KERNEL_REPO=${repo}",
+                "KERNEL_BRANCH=${branch}",
+                "KERNEL_SLOT=${slot}",
+                "KERNEL_COMMIT=${commit}",
+                "SKIP_MARKER=${skipMarker}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    set -o pipefail
+
+                    DETAILS_DIR="/home/amd/kernel_build_details"
+                    sudo mkdir -p "${DETAILS_DIR}"
+                    sudo chmod 755 "${DETAILS_DIR}"
+
+                    checkout_name() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local repo="${url##*/}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        printf '%s-%s' "${owner}" "${repo}"
+                    }
+
+                    repo_owner() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        owner="$(printf '%s' "${owner}" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
+                        printf '%s' "${owner}"
+                    }
+
+                    DETAILS="${DETAILS_DIR}/$(checkout_name "${KERNEL_REPO}").state"
+                    if [ ! -f "${DETAILS}" ]; then
+                        echo "ERROR: ${DETAILS} is missing."
+                        exit 1
+                    fi
+                    # shellcheck disable=SC1090
+                    . "${DETAILS}"
+                    SRC="${SAVED_SRC}"
+                    case "${SRC}" in
+                        /home/amd/*) ;;
+                        *)
+                            echo "ERROR: refusing to use ${SRC}"
+                            exit 1
+                            ;;
+                    esac
+
+                    if [ -f /etc/os-release ]; then
+                        . /etc/os-release
+                    else
+                        echo "ERROR: Cannot detect operating system."
+                        exit 1
+                    fi
+                    OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                    if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                        OS_ID=velinux
+                    fi
+                    if [ "${OS_ID}" = "ubuntu" ] || [ "${OS_ID}" = "debian" ] || [ "${OS_ID}" = "velinux" ]; then
+                        PKG_MGR=apt
+                    elif command -v dnf >/dev/null 2>&1; then
+                        PKG_MGR=dnf
+                    elif command -v yum >/dev/null 2>&1; then
+                        PKG_MGR=yum
+                    else
+                        echo "ERROR: ${OS_ID} has no apt, dnf, or yum."
+                        exit 1
+                    fi
+                    echo "Detected OS: ${NAME} (${OS_ID})"
+                    echo "Package manager: ${PKG_MGR}"
+                    echo "Source: ${SRC}"
+                    echo "Build record: ${DETAILS}"
+
+                    normalize_repo() {
+                        local u="$1"
+                        u="${u%/}"
+                        u="${u%.git}"
+                        printf '%s' "${u}"
+                    }
+
+                    kernel_in_grub() {
+                        local krel="$1"
+                        local vmlinuz="/boot/vmlinuz-${krel}"
+                        local cfg grubbin=""
+                        if [ ! -f "${vmlinuz}" ]; then
+                            return 1
+                        fi
+                        if command -v grubby >/dev/null 2>&1; then
+                            grubbin=grubby
+                        elif [ -x /usr/sbin/grubby ]; then
+                            grubbin=/usr/sbin/grubby
+                        fi
+                        if [ -n "${grubbin}" ]; then
+                            sudo "${grubbin}" --info=ALL | grep -F "${vmlinuz}" >/dev/null
+                            return $?
+                        fi
+                        for cfg in /boot/grub2/grub.cfg /boot/grub/grub.cfg; do
+                            if [ -f "${cfg}" ] && sudo grep -F "${krel}" "${cfg}" >/dev/null; then
+                                return 0
+                            fi
+                        done
+                        return 1
+                    }
+
+                    kernel_installed() {
+                        local krel="$1"
+                        if [ -z "${krel}" ] || [ ! -f "/boot/vmlinuz-${krel}" ] || [ ! -d "/lib/modules/${krel}" ]; then
+                            return 1
+                        fi
+                        kernel_in_grub "${krel}"
+                    }
+
+                    commit_record() {
+                        printf '%s/%s-%s%s.state' "${DETAILS_DIR}" "$(checkout_name "${KERNEL_REPO}")" "$1" "${CFG_TAG:-}"
+                    }
+
+                    write_record() {
+                        local dest="$1"
+                        sudo tee "${dest}" >/dev/null <<EOF
+SAVED_REPO='${2}'
+SAVED_BRANCH='${3}'
+SAVED_COMMIT='${4}'
+CONFIGURED_COMMIT='${5}'
+SAVED_KERNELRELEASE='${6}'
+SAVED_SRC='${7}'
+SAVED_CFG='${8:-none}'
+SAVED_MANUAL='0'
+EOF
+                        sudo chmod 644 "${dest}"
+                    }
+
+                    publish_record() {
+                        local record
+                        record="$(commit_record "${4}")"
+                        write_record "${record}" "$@"
+                        write_record "${DETAILS}" "$@"
+                        echo "Commit record: ${record}"
+                        echo "Active record: ${DETAILS}"
+                    }
+
+                    export GIT_TERMINAL_PROMPT=0
+                    # shellcheck disable=SC1090
+                    . "${DETAILS}"
+                    SRC="${SAVED_SRC}"
+                    COMMIT="${SAVED_COMMIT}"
+                    if [ -z "${COMMIT}" ] || [ -z "${SRC}" ]; then
+                        echo "ERROR: ${DETAILS} does not contain the selected commit and source."
+                        exit 1
+                    fi
+                    CFG_HASH="${SAVED_CFG:-none}"
+                    CFG_TAG=""
+                    if [ "${CFG_HASH}" != "none" ]; then
+                        CFG_TAG="-cfg${CFG_HASH}"
+                        echo "Custom config hash: ${CFG_HASH}"
+                    fi
+                    COMMIT_RECORD="$(commit_record "${COMMIT}")"
+                    if [ -f "${COMMIT_RECORD}" ]; then
+                        unset SAVED_MANUAL
+                        # shellcheck disable=SC1090
+                        . "${COMMIT_RECORD}"
+                    fi
+                    echo "Selected commit: ${COMMIT}"
+                    echo "Source: ${SRC}"
+                    if [ "${SAVED_MANUAL:-0}" != "1" ] \
+                        && [ "$(normalize_repo "${SAVED_REPO:-}")" = "$(normalize_repo "${KERNEL_REPO}")" ] \
+                        && [ "${SAVED_BRANCH:-}" = "${KERNEL_BRANCH}" ] \
+                        && [ "${SAVED_COMMIT:-}" = "${COMMIT}" ] \
+                        && kernel_installed "${SAVED_KERNELRELEASE:-}"; then
+                        publish_record "${KERNEL_REPO}" "${KERNEL_BRANCH}" "${COMMIT}" "${COMMIT}" "${SAVED_KERNELRELEASE}" "${SRC}" "${CFG_HASH}"
+                        echo "Using the kernel already installed: ${SAVED_KERNELRELEASE}"
+                        echo "Skipping compilation and package creation."
+                        echo "SKIPPED: the kernel is already installed for this commit, so it is not built again."
+                        : > "${WORKSPACE}/${SKIP_MARKER}"
+                        exit 0
+                    fi
+
+                    if [ ! -d "${SRC}/.git" ]; then
+                        echo "ERROR: ${SRC} is not a git repository."
+                        exit 1
+                    fi
+                    if [ ! -f "${SRC}/.config" ] || [ -z "${CONFIGURED_COMMIT:-}" ]; then
+                        echo "ERROR: ${SRC} is not configured."
+                        exit 1
+                    fi
+                    HEAD="$(git -c safe.directory="${SRC}" -C "${SRC}" rev-parse HEAD)"
+                    if [ "${HEAD}" != "${CONFIGURED_COMMIT}" ]; then
+                        echo "ERROR: ${SRC} is at ${HEAD}, configured commit is ${CONFIGURED_COMMIT}"
+                        exit 1
+                    fi
+
+                    cd "${SRC}"
+                    KREL="$(make -s kernelrelease)"
+                    echo "Kernel release: ${KREL}"
+
+                    echo "========================================"
+                    echo "     Building and installing ${SRC}"
+                    echo "========================================"
+
+                    if [ "${PKG_MGR}" = "apt" ]; then
+                        sudo make -C "${SRC}" -j"$(nproc)" INSTALL_MOD_STRIP=1 bindeb-pkg
+                    else
+                        sudo make -C "${SRC}" -j"$(nproc)" INSTALL_MOD_STRIP=1 binrpm-pkg RPMOPTS="--define '_topdir ${SRC}/rpmbuild'"
+                    fi
+
+                    KREL="$(make -s kernelrelease)"
+                    echo "Packaged kernel release: ${KREL}"
+
+                    echo "========================================"
+                    echo "     Installing ${KREL}"
+                    echo "========================================"
+
+                    if [ "${PKG_MGR}" = "apt" ]; then
+                        mapfile -t PACKAGES < <(find /home/amd -maxdepth 1 -type f -name "*${KREL}*.deb" ! -name '*dbg*' | sort -u)
+                        if [ "${#PACKAGES[@]}" -eq 0 ]; then
+                            echo "ERROR: no .deb files for ${KREL} were found in /home/amd"
+                            exit 1
+                        fi
+                        printf 'Installing: %s\n' "${PACKAGES[@]}"
+                        set +e
+                        sudo dpkg -i "${PACKAGES[@]}"
+                        INSTALL_RC=$?
+                        set -e
+                        if [ "${INSTALL_RC}" -ne 0 ]; then
+                            echo "Normal package install failed. Retrying with --force-all."
+                            sudo dpkg --force-all -i "${PACKAGES[@]}"
+                        fi
+                    else
+                        mapfile -t PACKAGES < <(find "${SRC}/rpmbuild" -type f -name 'kernel-*.rpm' ! -name 'kernel-headers-*' ! -name 'kernel-devel-*' ! -name '*debuginfo*' ! -name '*debugsource*' | sort -u)
+                        if [ "${#PACKAGES[@]}" -eq 0 ]; then
+                            echo "ERROR: no kernel RPM was produced under ${SRC}/rpmbuild"
+                            exit 1
+                        fi
+                        printf 'Installing: %s\n' "${PACKAGES[@]}"
+                        set +e
+                        sudo rpm -ivh "${PACKAGES[@]}"
+                        INSTALL_RC=$?
+                        set -e
+                        if [ "${INSTALL_RC}" -ne 0 ]; then
+                            echo "Normal package install failed. Retrying with --force."
+                            sudo rpm -ivh --force "${PACKAGES[@]}"
+                        fi
+                    fi
+
+                    if [ ! -f "/boot/vmlinuz-${KREL}" ]; then
+                        echo "ERROR: /boot/vmlinuz-${KREL} was not installed."
+                        ls -l /boot || true
+                        exit 1
+                    fi
+
+                    if [ ! -f "/boot/initramfs-${KREL}.img" ] && [ ! -f "/boot/initrd.img-${KREL}" ]; then
+                        echo "Initramfs is missing. Generating one."
+                        if command -v dracut >/dev/null 2>&1; then
+                            sudo dracut --force "/boot/initramfs-${KREL}.img" "${KREL}"
+                        elif command -v update-initramfs >/dev/null 2>&1; then
+                            sudo update-initramfs -c -k "${KREL}"
+                        else
+                            echo "ERROR: no dracut or update-initramfs, and no initramfs was installed."
+                            exit 1
+                        fi
+                    fi
+
+                    publish_record "${KERNEL_REPO}" "${KERNEL_BRANCH}" "${HEAD}" "${HEAD}" "${KREL}" "${SRC}" "${CFG_HASH}"
+                    echo "Installed ${KREL} from ${SRC}"
+                '''
+                finishSkippableStage(stageName, skipMarker)
+            }
+        }
+    }
+}
+
+def setDefaultKernel(def kernelTitle, String slot, String repo) {
+    stage("Set ${kernelTitle} for one boot") {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_SLOT=${slot}",
+                "KERNEL_REPO=${repo}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    checkout_name() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local repo="${url##*/}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        printf '%s-%s' "${owner}" "${repo}"
+                    }
+                    DETAILS="/home/amd/kernel_build_details/$(checkout_name "${KERNEL_REPO}").state"
+                    if [ ! -f "${DETAILS}" ]; then
+                        echo "ERROR: ${DETAILS} is missing."
+                        exit 1
+                    fi
+                    # shellcheck disable=SC1090
+                    . "${DETAILS}"
+                    KREL="${SAVED_KERNELRELEASE}"
+                    VMLINUZ="/boot/vmlinuz-${KREL}"
+                    echo "Selecting kernel for the next boot only: ${KREL}"
+                    echo "The saved GRUB default is left unchanged."
+                    echo "Build record: ${DETAILS}"
+
+                    if [ ! -f "${VMLINUZ}" ]; then
+                        echo "ERROR: ${VMLINUZ} was not found."
+                        exit 1
+                    fi
+
+                    if [ -f "/boot/initramfs-${KREL}.img" ]; then
+                        INITRD="/boot/initramfs-${KREL}.img"
+                    else
+                        INITRD="/boot/initrd.img-${KREL}"
+                    fi
+
+                    if command -v grubby >/dev/null 2>&1; then
+                        GRUBBY=grubby
+                    elif [ -x /usr/sbin/grubby ]; then
+                        GRUBBY=/usr/sbin/grubby
+                    else
+                        GRUBBY=""
+                    fi
+
+                    if [ -n "${GRUBBY}" ]; then
+                        echo "Using ${GRUBBY}"
+                        if ! sudo "${GRUBBY}" --info=ALL | grep -F "${VMLINUZ}" >/dev/null; then
+                            echo "No boot entry for ${VMLINUZ}. Adding one."
+                            sudo "${GRUBBY}" --add-kernel="${VMLINUZ}" \
+                                --initrd="${INITRD}" \
+                                --title="${KERNEL_SLOT} (${KREL})" \
+                                --copy-default
+                        fi
+                        ENTRY_ID="$(sudo "${GRUBBY}" --info="${VMLINUZ}" | awk -F'"' '/^id=/ { print $2; exit }')"
+                        if [ -z "${ENTRY_ID}" ]; then
+                            # Non-BLS GRUB entries (grub.cfg style) have no id=. Use the menu title.
+                            ENTRY_ID="$(sudo "${GRUBBY}" --info="${VMLINUZ}" | awk '/^title=/ { t = $0; sub(/^title=/, "", t); gsub(/^"|"$/, "", t); print t; exit }')"
+                            if [ -z "${ENTRY_ID}" ]; then
+                                echo "ERROR: grubby did not report an id or title for ${VMLINUZ}"
+                                exit 1
+                            fi
+                            MENU_CFG="/boot/grub2/grub.cfg"
+                            sudo test -f "${MENU_CFG}" || MENU_CFG="/boot/grub/grub.cfg"
+                            menu_has_entry() {
+                                sudo test -f "${MENU_CFG}" && sudo grep -F "${ENTRY_ID}" "${MENU_CFG}" | grep -q menuentry
+                            }
+                            # grub2-mkconfig names its own entries "<distro> (<release>) ..." and ignores the title
+                            # that grubby added, so also look the entry up by kernel release.
+                            menu_title_for_krel() {
+                                sudo grep -E "^[[:space:]]*menuentry " "${MENU_CFG}" 2>/dev/null \
+                                    | grep -F "(${KREL})" | grep -vi rescue | head -n 1 \
+                                    | awk -F"'" '{ print $2 }'
+                            }
+                            if ! menu_has_entry; then
+                                FOUND_TITLE="$(menu_title_for_krel || true)"
+                                if [ -n "${FOUND_TITLE}" ]; then
+                                    ENTRY_ID="${FOUND_TITLE}"
+                                fi
+                            fi
+                            if ! menu_has_entry; then
+                                # The kernel is installed but the menu was not rebuilt after it. Back up and rebuild.
+                                echo "GRUB menu ${MENU_CFG} has no entry for ${ENTRY_ID}. Rebuilding the menu."
+                                if sudo test -f "${MENU_CFG}"; then
+                                    sudo cp -a "${MENU_CFG}" "${MENU_CFG}.bak"
+                                fi
+                                if command -v grub2-mkconfig >/dev/null 2>&1; then
+                                    sudo grub2-mkconfig -o "${MENU_CFG}" || { echo "ERROR: grub2-mkconfig failed"; exit 1; }
+                                elif command -v grub-mkconfig >/dev/null 2>&1; then
+                                    sudo grub-mkconfig -o "${MENU_CFG}" || { echo "ERROR: grub-mkconfig failed"; exit 1; }
+                                else
+                                    echo "ERROR: no grub2-mkconfig or grub-mkconfig found to rebuild the menu"
+                                    exit 1
+                                fi
+                                if ! menu_has_entry; then
+                                    FOUND_TITLE="$(menu_title_for_krel || true)"
+                                    if [ -n "${FOUND_TITLE}" ]; then
+                                        echo "Using the menu title generated for ${KREL}: ${FOUND_TITLE}"
+                                        ENTRY_ID="${FOUND_TITLE}"
+                                    fi
+                                fi
+                                if ! menu_has_entry; then
+                                    echo "ERROR: no GRUB menu entry for ${KREL} (grubby title '${ENTRY_ID}') in ${MENU_CFG} even after rebuilding it"
+                                    exit 1
+                                fi
+                            fi
+                            echo "Using GRUB menu title as the boot entry: ${ENTRY_ID}"
+                        fi
+                        echo "Boot entry id: ${ENTRY_ID}"
+
+                        if command -v grub2-editenv >/dev/null 2>&1; then
+                            EDITENV=grub2-editenv
+                        elif command -v grub-editenv >/dev/null 2>&1; then
+                            EDITENV=grub-editenv
+                        else
+                            EDITENV=""
+                        fi
+
+                        pin_grubenv() {
+                            local envfile="$1"
+                            local envdir next_now
+                            envdir="$(dirname "${envfile}")"
+                            if ! sudo test -d "${envdir}"; then
+                                echo "Bootloader directory is missing: ${envdir}"
+                                return 1
+                            fi
+                            if ! sudo test -f "${envfile}"; then
+                                sudo "${EDITENV}" "${envfile}" create
+                            fi
+                            sudo "${EDITENV}" "${envfile}" set "next_entry=${ENTRY_ID}"
+                            next_now="$(sudo "${EDITENV}" "${envfile}" list | awk -F= '/^next_entry=/ { print substr($0, index($0, "=") + 1); exit }')"
+                            if [ "${next_now}" != "${ENTRY_ID}" ]; then
+                                echo "ERROR: next_entry in ${envfile} is '${next_now}', expected '${ENTRY_ID}'"
+                                return 1
+                            fi
+                            echo "One-time boot entry in ${envfile}"
+                            sudo "${EDITENV}" "${envfile}" list
+                        }
+
+                        if [ -n "${EDITENV}" ]; then
+                            for envfile in /boot/grub2/grubenv /boot/grub/grubenv; do
+                                if [ -f "${envfile}" ]; then
+                                    pin_grubenv "${envfile}"
+                                fi
+                            done
+
+                            VENDOR="$(sudo efibootmgr -v 2>/dev/null | python3 -c '
+import sys
+text = sys.stdin.read().splitlines()
+current = ""
+for line in text:
+    if line.startswith("BootCurrent:"):
+        parts = line.split()
+        if len(parts) > 1:
+            current = parts[1].strip()
+entry = ""
+for line in text:
+    if current and line.startswith("Boot" + current):
+        entry = line
+        break
+tokens = []
+cur = []
+for ch in entry:
+    if ch.isalnum() or ch in "._-":
+        cur.append(ch)
+    elif cur:
+        tokens.append("".join(cur))
+        cur = []
+if cur:
+    tokens.append("".join(cur))
+vendor = ""
+for i, tok in enumerate(tokens):
+    if tok.upper() == "EFI" and i + 1 < len(tokens):
+        nxt = tokens[i + 1]
+        if nxt.upper() not in ("BOOT", "FILE"):
+            vendor = nxt
+            break
+print(vendor)
+')"
+                            echo "Active EFI directory: ${VENDOR:-unknown}"
+                            if [ -n "${VENDOR}" ]; then
+                                VENDOR_LC="$(printf '%s' "${VENDOR}" | tr '[:upper:]' '[:lower:]')"
+                                PINNED_EFI=""
+                                while IFS= read -r dir; do
+                                    [ -n "${dir}" ] || continue
+                                    base="$(basename "${dir}")"
+                                    base_lc="$(printf '%s' "${base}" | tr '[:upper:]' '[:lower:]')"
+                                    if [ "${base_lc}" = "${VENDOR_LC}" ]; then
+                                        pin_grubenv "${dir}/grubenv"
+                                        PINNED_EFI=1
+                                    fi
+                                done < <(sudo find /boot/efi/EFI /boot/efi/efi /boot/EFI /efi/EFI -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+                                if [ -z "${PINNED_EFI}" ]; then
+                                    echo "ERROR: EFI directory ${VENDOR} was not found."
+                                    exit 1
+                                fi
+                            fi
+                        else
+                            echo "ERROR: grub-editenv is not available, so the one-time boot entry cannot be set."
+                            exit 1
+                        fi
+                    else
+                        echo "grubby is not present. Updating GRUB directly."
+                        if [ -d /boot/grub2 ]; then
+                            GRUB_CFG="/boot/grub2/grub.cfg"
+                        else
+                            GRUB_CFG="/boot/grub/grub.cfg"
+                        fi
+                        if command -v update-grub >/dev/null 2>&1; then
+                            sudo update-grub
+                        elif command -v grub2-mkconfig >/dev/null 2>&1; then
+                            sudo grub2-mkconfig -o "${GRUB_CFG}"
+                        elif command -v grub-mkconfig >/dev/null 2>&1; then
+                            sudo grub-mkconfig -o "${GRUB_CFG}"
+                        else
+                            echo "ERROR: neither grubby nor grub-mkconfig is available."
+                            exit 1
+                        fi
+
+                        TITLE=""
+                        SUB=""
+                        while IFS= read -r line; do
+                            case "${line}" in
+                                "submenu "*)
+                                    if [ -z "${SUB}" ]; then
+                                        rest="${line#submenu }"
+                                        q="${rest:0:1}"
+                                        rest="${rest:1}"
+                                        SUB="${rest%%${q}*}"
+                                    fi
+                                    ;;
+                                *menuentry*"${KREL}"*)
+                                    case "${line}" in
+                                        *recovery*)
+                                            ;;
+                                        *)
+                                            rest="${line#*menuentry }"
+                                            q="${rest:0:1}"
+                                            rest="${rest:1}"
+                                            TITLE="${rest%%${q}*}"
+                                            break
+                                            ;;
+                                    esac
+                                    ;;
+                            esac
+                        done < <(sudo cat "${GRUB_CFG}")
+
+                        if [ -z "${TITLE}" ]; then
+                            echo "ERROR: no GRUB menu entry contains ${KREL}"
+                            exit 1
+                        fi
+                        if [ -n "${SUB}" ]; then
+                            NEXT_ENTRY="${SUB}>${TITLE}"
+                        else
+                            NEXT_ENTRY="${TITLE}"
+                        fi
+                        if command -v grub2-editenv >/dev/null 2>&1; then
+                            EDITENV=grub2-editenv
+                        elif command -v grub-editenv >/dev/null 2>&1; then
+                            EDITENV=grub-editenv
+                        else
+                            echo "ERROR: grub-editenv is not available, so the one-time boot entry cannot be set."
+                            exit 1
+                        fi
+                        NEXT_SET=""
+                        for envfile in /boot/grub2/grubenv /boot/grub/grubenv; do
+                            if [ -f "${envfile}" ]; then
+                                sudo "${EDITENV}" "${envfile}" set "next_entry=${NEXT_ENTRY}"
+                                echo "One-time boot entry in ${envfile}: ${NEXT_ENTRY}"
+                                sudo "${EDITENV}" "${envfile}" list
+                                NEXT_SET=1
+                            fi
+                        done
+                        if [ -z "${NEXT_SET}" ]; then
+                            echo "ERROR: no GRUB environment file was found for the one-time boot entry."
+                            exit 1
+                        fi
+                    fi
+                '''
+            }
+        }
+    }
+}
+
+def rebootKernel(def kernelTitle, String slot, String repo) {
+    stage("Reboot ${kernelTitle}") {
+        def skipReboot = false
+        node(params.NODE) {
+            withEnv(["KERNEL_REPO=${repo}"]) {
+                def check = sh(returnStatus: true, script: '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    checkout_name() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local repo="${url##*/}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        printf '%s-%s' "${owner}" "${repo}"
+                    }
+                    DETAILS="/home/amd/kernel_build_details/$(checkout_name "${KERNEL_REPO}").state"
+                    if [ ! -f "${DETAILS}" ]; then
+                        echo "ERROR: ${DETAILS} is missing."
+                        exit 1
+                    fi
+                    # shellcheck disable=SC1090
+                    . "${DETAILS}"
+                    KREL="${SAVED_KERNELRELEASE}"
+                    if [ -z "${KREL}" ]; then
+                        echo "ERROR: SAVED_KERNELRELEASE is empty in ${DETAILS}"
+                        exit 1
+                    fi
+                    CURRENT="$(uname -r)"
+                    echo "Expected kernel: ${KREL}"
+                    echo "Running kernel : ${CURRENT}"
+                    printf '%s\n' "${KREL}" | sudo tee /home/amd/expected-kernel >/dev/null
+                    sudo chmod 644 /home/amd/expected-kernel
+                    if [ "${CURRENT}" = "${KREL}" ]; then
+                        echo "Already running ${KREL}. Reboot is not required."
+                        exit 0
+                    fi
+                    exit 2
+                ''')
+                if (check == 1) {
+                    error("Could not read the kernel build record for ${kernelTitle}.")
+                }
+                skipReboot = (check == 0)
+            }
+        }
+        if (skipReboot) {
+            echo "Already running the selected kernel. Skipping reboot."
+        } else {
+            node(params.NODE) {
+                withEnv([
+                    "KERNEL_SLOT=${slot}",
+                    "KERNEL_REPO=${repo}"
+                ]) {
+                    sh '''#!/bin/bash
+                        if [ "$(id -u)" -eq 0 ]; then
+                            sudo() {
+                                while [ "$#" -gt 0 ]; do
+                                    case "$1" in
+                                        *=*)
+                                            export "$1"
+                                            shift
+                                            ;;
+                                        -*)
+                                            shift
+                                            ;;
+                                        *)
+                                            break
+                                            ;;
+                                    esac
+                                done
+                                "$@"
+                            }
+                        fi
+                        set -e
+                        checkout_name() {
+                            local url="$1"
+                            url="${url%/}"
+                            url="${url%.git}"
+                            local repo="${url##*/}"
+                            local owner="${url%/*}"
+                            owner="${owner##*/}"
+                            printf '%s-%s' "${owner}" "${repo}"
+                        }
+                        DETAILS="/home/amd/kernel_build_details/$(checkout_name "${KERNEL_REPO}").state"
+                        if [ ! -f "${DETAILS}" ]; then
+                            echo "ERROR: ${DETAILS} is missing."
+                            exit 1
+                        fi
+                        # shellcheck disable=SC1090
+                        . "${DETAILS}"
+                        KREL="${SAVED_KERNELRELEASE}"
+                        printf '%s\n' "${KREL}" | sudo tee /home/amd/expected-kernel >/dev/null
+                        sudo chmod 644 /home/amd/expected-kernel
+                        cat /proc/sys/kernel/random/boot_id | sudo tee /home/amd/previous-boot-id >/dev/null
+                        sudo chmod 644 /home/amd/previous-boot-id
+                        sync
+                        echo "Rebooting into ${KREL}"
+                        if command -v systemd-run >/dev/null 2>&1; then
+                            sudo systemd-run \
+                                --unit="jenkins-${KERNEL_SLOT}-${BUILD_NUMBER}" \
+                                --on-active=25s \
+                                --timer-property=AccuracySec=1s \
+                                /bin/systemctl reboot
+                        else
+                            sudo sh -c 'nohup sh -c "sleep 25; systemctl reboot" >/tmp/jenkins-kernel-reboot.log 2>&1 &'
+                        fi
+                    '''
+                }
+            }
+
+            sleep(time: 1, unit: 'MINUTES')
+            timeout(time: 45, unit: 'MINUTES') {
+                waitUntil {
+                    def rebooted = false
+                    try {
+                        node(params.NODE) {
+                            def rc = sh(returnStatus: true, script: '''#!/bin/bash
+                                if [ "$(id -u)" -eq 0 ]; then
+                                    sudo() {
+                                        while [ "$#" -gt 0 ]; do
+                                            case "$1" in
+                                                *=*)
+                                                    export "$1"
+                                                    shift
+                                                    ;;
+                                                -*)
+                                                    shift
+                                                    ;;
+                                                *)
+                                                    break
+                                                    ;;
+                                            esac
+                                        done
+                                        "$@"
+                                    }
+                                fi
+                                if [ ! -f /home/amd/previous-boot-id ]; then
+                                    echo "previous-boot-id is missing"
+                                    exit 1
+                                fi
+                                PREVIOUS_BOOT="$(cat /home/amd/previous-boot-id)"
+                                CURRENT_BOOT="$(cat /proc/sys/kernel/random/boot_id)"
+                                EXPECTED="$(cat /home/amd/expected-kernel 2>/dev/null || true)"
+                                RUNNING="$(uname -r)"
+                                echo "Previous boot id: ${PREVIOUS_BOOT}"
+                                echo "Current boot id : ${CURRENT_BOOT}"
+                                echo "Expected kernel : ${EXPECTED}"
+                                echo "Running kernel  : ${RUNNING}"
+                                if [ "${CURRENT_BOOT}" = "${PREVIOUS_BOOT}" ]; then
+                                    exit 1
+                                fi
+                                if [ -z "${EXPECTED}" ] || [ "${RUNNING}" != "${EXPECTED}" ]; then
+                                    echo "ERROR: reboot completed on ${RUNNING}, expected ${EXPECTED}"
+                                    exit 2
+                                fi
+                                exit 0
+                            ''')
+                            if (rc == 2) {
+                                error("The machine rebooted, but it is not running the selected kernel.")
+                            }
+                            rebooted = (rc == 0)
+                        }
+                    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException e) {
+                        throw e
+                    } catch (Exception e) {
+                        echo "Node ${params.NODE} is not reachable yet: ${e}"
+                    }
+                    if (!rebooted) {
+                        echo "Node ${params.NODE} has not come back from reboot yet. Checking again."
+                    }
+                    return rebooted
+                }
+            }
+        }
+    }
+}
+
+def runElves(def kernelTitle, String virtLogName, String side, String repo) {
+    def bootLog = ''
+    def virtLog = ''
+    def report = ''
+
+    stage("Prepare ELVES for ${kernelTitle}") {
+        node(params.NODE) {
+            withEnv([
+                "ELVES_REPO=${params.ELVES_REPO.trim()}",
+                "ELVES_REF=${params.ELVES_BRANCH_OR_TAG.trim()}",
+                "APPLY_ELVES_PATCHES=${params.APPLY_ELVES_PATCHES}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    export GIT_TERMINAL_PROMPT=0
+                    ELVES_DIR=/home/amd/elves
+                    elves_git() {
+                        git -c safe.directory="${ELVES_DIR}" -C "${ELVES_DIR}" "$@"
+                    }
+                    choose_patch_dir() {
+                        PATCH_DIR=""
+                        if [ -f /etc/os-release ]; then
+                            . /etc/os-release
+                        else
+                            echo "ERROR: Cannot detect operating system."
+                            exit 1
+                        fi
+                        OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                        if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                            OS_ID=velinux
+                        fi
+                        case "${OS_ID}" in
+                            anolis)
+                                PATCH_DIR=/home/amd/virtualization_patches/Anolis_patches
+                                ;;
+                            velinux)
+                                PATCH_DIR=/home/amd/virtualization_patches/veLinux_patches
+                                ;;
+                            openeuler)
+                                PATCH_DIR=/home/amd/virtualization_patches/openEuler_patches
+                                ;;
+                            opencloudos)
+                                PATCH_DIR=/home/amd/virtualization_patches/OpenCloudOS_patches
+                                ;;
+                            ubuntu)
+                                PATCH_DIR=""
+                                ;;
+                            *)
+                                echo "ERROR: no virtualization patch directory for ${OS_ID}."
+                                exit 1
+                                ;;
+                        esac
+                        echo "Patch directory: ${PATCH_DIR:-none}"
+                    }
+                    load_virtualization_patches() {
+                        shopt -s nullglob
+                        PATCHES=()
+                        if [ -n "${PATCH_DIR}" ]; then
+                            PATCHES=("${PATCH_DIR}"/*.patch)
+                        fi
+                        PATCH_PATHS=()
+                        if [ "${#PATCHES[@]}" -gt 0 ]; then
+                            mapfile -t PATCH_PATHS < <(git apply --numstat "${PATCHES[@]}" | awk '{print $3}' | sort -u)
+                        fi
+                    }
+                    virtualization_patches_are_applied() {
+                        local patched_tree dirty_path patch_path path_ok
+                        [ "${#PATCHES[@]}" -gt 0 ] || return 1
+                        patched_tree="$(mktemp -d)"
+                        elves_git archive HEAD | tar -x -C "${patched_tree}"
+                        if ! git -C "${patched_tree}" apply "${PATCHES[@]}"; then
+                            rm -rf "${patched_tree}"
+                            return 1
+                        fi
+                        while IFS= read -r dirty_path; do
+                            [ -n "${dirty_path}" ] || continue
+                            path_ok=0
+                            for patch_path in "${PATCH_PATHS[@]}"; do
+                                if [ "${dirty_path}" = "${patch_path}" ]; then
+                                    path_ok=1
+                                    break
+                                fi
+                            done
+                            if [ "${path_ok}" -ne 1 ] || ! cmp -s "${ELVES_DIR}/${dirty_path}" "${patched_tree}/${dirty_path}"; then
+                                rm -rf "${patched_tree}"
+                                return 1
+                            fi
+                        done < <(elves_git diff --name-only)
+                        rm -rf "${patched_tree}"
+                        return 0
+                    }
+                    remove_untracked_patch_files() {
+                        local patch_path status_line
+                        for patch_path in "${PATCH_PATHS[@]}"; do
+                            status_line="$(elves_git status --porcelain -- "${patch_path}")"
+                            case "${status_line}" in
+                                '?? '*)
+                                    rm -f "${ELVES_DIR}/${patch_path}"
+                                    echo "Removed untracked patch file: ${patch_path}"
+                                    ;;
+                            esac
+                        done
+                    }
+                    if [ -d "${ELVES_DIR}/.git" ]; then
+                        echo "ELVES repository found: ${ELVES_DIR}"
+                        elves_git fetch --tags --force origin
+                    elif [ -e "${ELVES_DIR}" ]; then
+                        echo "ERROR: ${ELVES_DIR} exists but is not a git checkout."
+                        exit 1
+                    else
+                        echo "Cloning ${ELVES_REPO} into ${ELVES_DIR}"
+                        sudo git clone --branch "${ELVES_REF}" "${ELVES_REPO}" "${ELVES_DIR}"
+                        if id amd >/dev/null 2>&1; then
+                            sudo chown -R amd:amd "${ELVES_DIR}"
+                        fi
+                        elves_git fetch --tags --force origin
+                    fi
+                    if elves_git show-ref --verify --quiet "refs/remotes/origin/${ELVES_REF}"; then
+                        ELVES_REF_KIND=branch
+                        ELVES_TARGET="$(elves_git rev-parse "origin/${ELVES_REF}")"
+                    elif elves_git rev-parse --verify --quiet "refs/tags/${ELVES_REF}^{commit}" >/dev/null; then
+                        ELVES_REF_KIND=tag
+                        ELVES_TARGET="$(elves_git rev-parse "refs/tags/${ELVES_REF}^{commit}")"
+                    else
+                        echo "ERROR: branch or tag ${ELVES_REF} was not found in ${ELVES_REPO}"
+                        exit 1
+                    fi
+                    choose_patch_dir
+                    load_virtualization_patches
+                    PIPELINE_PATCHES=0
+                    if [ "$(elves_git rev-parse HEAD)" = "${ELVES_TARGET}" ]; then
+                        echo "ELVES is already at ${ELVES_REF}. Local changes were kept."
+                        if [ -n "$(elves_git status --porcelain --untracked-files=no)" ] && virtualization_patches_are_applied; then
+                            echo "Virtualization patches are already present in the working tree."
+                            PIPELINE_PATCHES=1
+                        fi
+                    else
+                        echo "ELVES ref is changing to ${ELVES_REF}. Uncommitted changes will be removed before checkout."
+                        remove_untracked_patch_files
+                        if [ "${ELVES_REF_KIND}" = "branch" ]; then
+                            if elves_git show-ref --verify --quiet "refs/heads/${ELVES_REF}"; then
+                                elves_git checkout -f "${ELVES_REF}"
+                            else
+                                elves_git checkout -f -b "${ELVES_REF}" "origin/${ELVES_REF}"
+                            fi
+                            elves_git pull --ff-only origin "${ELVES_REF}"
+                        else
+                            elves_git checkout -f --detach "refs/tags/${ELVES_REF}"
+                        fi
+                    fi
+                    if [ "${APPLY_ELVES_PATCHES}" = "YES" ] && [ -z "${PATCH_DIR}" ]; then
+                        echo "Ubuntu uses the selected ELVES branch or tag unchanged."
+                    elif [ "${APPLY_ELVES_PATCHES}" = "YES" ]; then
+                        case "${ELVES_REF}" in
+                            downstream|elves_09_2026|elves_09_2026_downstream) ;;
+                            *)
+                                echo "ERROR: the virtualization patches apply only to downstream, elves_09_2026, and elves_09_2026_downstream."
+                                exit 1
+                                ;;
+                        esac
+                        if [ "${#PATCHES[@]}" -eq 0 ]; then
+                            echo "ERROR: no patches found in ${PATCH_DIR}"
+                            exit 1
+                        fi
+                        if [ "${PIPELINE_PATCHES}" -eq 1 ]; then
+                            echo "Virtualization patches are already applied."
+                        elif [ "$(elves_git rev-parse HEAD)" = "${ELVES_TARGET}" ] && [ -n "$(elves_git status --porcelain --untracked-files=no)" ]; then
+                            for PATCH in "${PATCHES[@]}"; do
+                                if elves_git apply --check "${PATCH}"; then
+                                    elves_git apply "${PATCH}"
+                                    echo "Applied patch: $(basename "${PATCH}")"
+                                else
+                                    echo "Kept existing local changes. Patch was not reapplied: $(basename "${PATCH}")"
+                                fi
+                            done
+                        else
+                            for PATCH in "${PATCHES[@]}"; do
+                                elves_git apply --check "${PATCH}"
+                                elves_git apply "${PATCH}"
+                                echo "Applied patch: $(basename "${PATCH}")"
+                            done
+                        fi
+                    else
+                        echo "ELVES patches were not requested."
+                    fi
+                    echo "ELVES ref type: ${ELVES_REF_KIND}"
+                    echo "ELVES ref: ${ELVES_REF}"
+                    echo "ELVES commit: $(git -c safe.directory="${ELVES_DIR}" -C "${ELVES_DIR}" rev-parse HEAD)"
+                '''
+            }
+        }
+    }
+
+    def platform = params.NODE?.trim() ?: ''
+    if (!platform) {
+        error('NODE is required.')
+    }
+    def splitAt = platform.lastIndexOf('_')
+    if (splitAt > 0 && splitAt < platform.length() - 1) {
+        platform = platform.substring(splitAt + 1)
+    }
+    platform = platform.toLowerCase()
+
+    stage("Prepare Guest Kernel for ${kernelTitle}") {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_SLOT=${side}",
+                "KERNEL_REPO=${repo}",
+                "PLATFORM=${platform}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    EXPECTED="$(cat /home/amd/expected-kernel)"
+                    CURRENT="$(uname -r)"
+                    echo "Expected kernel: ${EXPECTED}"
+                    echo "Running kernel : ${CURRENT}"
+                    if [ "${CURRENT}" != "${EXPECTED}" ]; then
+                        echo "ERROR: running kernel does not match the kernel that was installed."
+                        exit 1
+                    fi
+                    KVM_WAIT=0
+                    if [ ! -e /dev/kvm ]; then
+                        echo "/dev/kvm is not present yet. Loading the KVM module and waiting up to 120 seconds for it."
+                        if grep -q 'AuthenticAMD' /proc/cpuinfo; then
+                            KVM_MOD=kvm_amd
+                        else
+                            KVM_MOD=kvm_intel
+                        fi
+                        sudo modprobe "${KVM_MOD}" || echo "WARNING: modprobe ${KVM_MOD} failed."
+                        while [ ! -e /dev/kvm ] && [ "${KVM_WAIT}" -lt 120 ]; do
+                            sleep 2
+                            KVM_WAIT=$((KVM_WAIT + 2))
+                        done
+                    fi
+                    if [ ! -e /dev/kvm ]; then
+                        echo "ERROR: /dev/kvm is missing after ${KVM_WAIT} seconds. Virtualization tests cannot run."
+                        id
+                        lsmod | grep -i kvm || true
+                        sudo dmesg | grep -iE "kvm|svm" | tail -n 20 || true
+                        exit 1
+                    fi
+                    echo "/dev/kvm is present (waited ${KVM_WAIT} seconds): $(ls -l /dev/kvm)"
+                    printf '%s\n' "${CURRENT}" > "${WORKSPACE}/${KERNEL_SLOT}_running-kernel.txt"
+
+                    RELEASE="$(uname -r)"
+                    VMLINUZ="/boot/vmlinuz-${RELEASE}"
+                    MODULES="/lib/modules/${RELEASE}"
+                    if [ ! -f "${VMLINUZ}" ]; then
+                        echo "ERROR: built kernel image was not found: ${VMLINUZ}"
+                        exit 1
+                    fi
+                    if [ ! -d "${MODULES}" ]; then
+                        echo "ERROR: kernel modules were not found: ${MODULES}"
+                        exit 1
+                    fi
+                    DETAILS_DIR="/home/amd/kernel_build_details"
+                    sudo mkdir -p "${DETAILS_DIR}"
+                    sudo chmod 755 "${DETAILS_DIR}"
+                    GUEST_INITRD="${DETAILS_DIR}/guest-initramfs-${RELEASE}.img"
+                    echo "Building a guest initramfs for ${RELEASE}"
+                    DRIVERS=""
+                    for mod in virtio virtio_ring virtio_pci virtio_blk virtio_scsi virtio_net xfs ext4 btrfs; do
+                        found_mod=0
+                        for suffix in ko ko.xz ko.zst ko.gz; do
+                            if find "${MODULES}" -name "${mod}.${suffix}" | grep -q .; then
+                                found_mod=1
+                                break
+                            fi
+                        done
+                        if [ "${found_mod}" -eq 1 ]; then
+                            DRIVERS="${DRIVERS} ${mod}"
+                        fi
+                    done
+                    DRIVERS="${DRIVERS# }"
+                    if [ -n "${DRIVERS}" ]; then
+                        echo "Guest initramfs drivers: ${DRIVERS}"
+                    else
+                        echo "Guest initramfs drivers: none as modules; using the built-in drivers"
+                    fi
+                    if command -v dracut >/dev/null 2>&1; then
+                        if [ -n "${DRIVERS}" ]; then
+                            sudo dracut --force --no-hostonly \
+                                --add-drivers "${DRIVERS}" \
+                                "${GUEST_INITRD}" "${RELEASE}"
+                        else
+                            sudo dracut --force --no-hostonly "${GUEST_INITRD}" "${RELEASE}"
+                        fi
+                    elif command -v mkinitramfs >/dev/null 2>&1; then
+                        sudo mkinitramfs -o "${GUEST_INITRD}" "${RELEASE}"
+                    else
+                        echo "ERROR: dracut or mkinitramfs is required to build the guest initramfs."
+                        exit 1
+                    fi
+                    if [ ! -s "${GUEST_INITRD}" ]; then
+                        echo "ERROR: guest initramfs was not created: ${GUEST_INITRD}"
+                        exit 1
+                    fi
+                    sudo chmod 644 "${GUEST_INITRD}"
+                    printf '%s\n' "${VMLINUZ}" | sudo tee "${DETAILS_DIR}/guest-vmlinuz" >/dev/null
+                    printf '%s\n' "${GUEST_INITRD}" | sudo tee "${DETAILS_DIR}/guest-initrd" >/dev/null
+                    sudo chmod 644 "${DETAILS_DIR}/guest-vmlinuz" "${DETAILS_DIR}/guest-initrd"
+                    echo "Guest kernel: ${VMLINUZ}"
+                    echo "Guest initrd: ${GUEST_INITRD}"
+                '''
+                def nameText = sh(returnStdout: true, script: '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    repo_owner() {
+                        local url="$1"
+                        url="${url%/}"
+                        url="${url%.git}"
+                        local owner="${url%/*}"
+                        owner="${owner##*/}"
+                        owner="$(printf '%s' "${owner}" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
+                        printf '%s' "${owner}"
+                    }
+                    OWNER="$(repo_owner "${KERNEL_REPO}")"
+                    if [ -z "${OWNER}" ]; then
+                        echo "ERROR: could not derive a repository owner from ${KERNEL_REPO}" >&2
+                        exit 1
+                    fi
+                    if [ -f /etc/os-release ]; then
+                        . /etc/os-release
+                    fi
+                    DISTRO="$(printf '%s' "${NAME:-${ID:-os}}" | tr -cd '[:alnum:]')"
+                    if [ -z "${DISTRO}" ]; then
+                        echo "ERROR: could not detect the distribution name." >&2
+                        exit 1
+                    fi
+                    if [ -z "${PLATFORM}" ]; then
+                        echo "ERROR: platform was not found in the node name." >&2
+                        exit 1
+                    fi
+                    RELEASE="$(uname -r)"
+                    RELEASE="${RELEASE%+}"
+                    KERNEL_VER="${RELEASE%%-*}"
+                    printf '%s\n' "${PLATFORM}_${DISTRO}_${KERNEL_VER}-${OWNER}_${KERNEL_SLOT}_BOOT_LOG.md"
+                    printf '%s\n' "${PLATFORM}_${DISTRO}_${KERNEL_VER}-${OWNER}_${KERNEL_SLOT}_VIRT_LOG.md"
+                    printf '%s\n' "${PLATFORM}_${DISTRO}_ELVES_Virtualization_Validation.xlsx"
+                ''').trim()
+                def nameLines = nameText.split("\n")
+                if (nameLines.length < 3) {
+                    error("Could not build artifact names for ${kernelTitle}.")
+                }
+                bootLog = nameLines[0].trim()
+                virtLog = nameLines[1].trim()
+                report = nameLines[2].trim()
+            }
+        }
+    }
+    echo "Boot log: ${bootLog}"
+    echo "Virt log: ${virtLog}"
+    echo "Workbook: ${report}"
+
+    stage("Avocado Setup for ${kernelTitle}") {
+        node(params.NODE) {
+            sh '''#!/bin/bash
+                if [ "$(id -u)" -eq 0 ]; then
+                    sudo() {
+                        while [ "$#" -gt 0 ]; do
+                            case "$1" in
+                                *=*)
+                                    export "$1"
+                                    shift
+                                    ;;
+                                -*)
+                                    shift
+                                    ;;
+                                *)
+                                    break
+                                    ;;
+                            esac
+                        done
+                        "$@"
+                    }
+                fi
+                set -e
+                if [ -f /etc/os-release ]; then
+                    . /etc/os-release
+                else
+                    echo "ERROR: Cannot detect operating system."
+                    exit 1
+                fi
+                OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                    OS_ID=velinux
+                fi
+                echo "Detected OS: ${NAME}"
+                echo "OS ID: ${OS_ID}"
+
+                if [ "${OS_ID}" = "ubuntu" ]; then
+                    echo
+                    echo "Ubuntu detected."
+                    echo "Installing dependencies using apt..."
+                    sudo apt-get update
+                    sudo apt-get install -y \
+                        python3 python3-pip python3-dev python3-setuptools \
+                        python3-openpyxl \
+                        p7zip attr \
+                        libvirt-dev libvirt-daemon-system libvirt-clients virtinst \
+                        libosinfo-1.0-0 libosinfo-bin \
+                        qemu-system-x86 qemu-utils qemu-kvm \
+                        tcpdump arping \
+                        nfs-kernel-server bridge-utils \
+                        git wget \
+                        libguestfs-tools seabios isc-dhcp-client cloud-guest-utils
+                    # Installed qemu packages can lag behind; bring them in line on every run.
+                    sudo apt-get install -y --only-upgrade qemu-system-x86 qemu-utils
+                elif [ "${OS_ID}" = "velinux" ]; then
+                    echo
+                    echo "veLinux detected."
+                    echo "Installing dependencies using apt..."
+                    sudo apt-get update
+                    sudo apt-get install -y \
+                        libguestfs-tools qemu-system-x86 qemu-utils seabios ovmf \
+                        xorriso cpio gzip curl wget coreutils ca-certificates \
+                        git python3-pip python3-venv python3-dev python3-openpyxl \
+                        gcc make pkg-config tcpdump netcat-openbsd \
+                        iproute2 iputils-arping bridge-utils \
+                        libvirt-daemon-system libvirt-clients
+                    # Installed qemu packages can lag behind; bring them in line on every run.
+                    sudo apt-get install -y --only-upgrade qemu-system-x86 qemu-utils
+                elif [ "${OS_ID}" = "anolis" ]; then
+                    echo
+                    echo "Anolis detected."
+                    echo "Installing dependencies using dnf..."
+                    sudo dnf install -y \
+                        python3 python3-pip python3-devel python3-setuptools \
+                        attr \
+                        libvirt-devel libvirt libvirt-client virt-install \
+                        libosinfo \
+                        qemu-kvm qemu-img \
+                        tcpdump iputils \
+                        nfs-utils bridge-utils \
+                        git wget \
+                        guestfs-tools libguestfs seabios dhcp-client cloud-utils-growpart
+                    # Installed qemu packages can lag behind qemu-kvm; bring them in line on every run.
+                    sudo dnf upgrade -y 'qemu*'
+                elif [ "${OS_ID}" = "openeuler" ]; then
+                    echo
+                    echo "openEuler detected."
+                    echo "Installing dependencies using dnf..."
+                    sudo dnf install -y \
+                        python3 python3-pip python3-devel python3-setuptools python3-openpyxl \
+                        gcc make numactl policycoreutils-python-utils openssl-devel xz-devel libtool \
+                        attr \
+                        libvirt-devel libvirt libvirt-client virt-install \
+                        libosinfo \
+                        qemu-kvm qemu-img qemu-system-x86_64 edk2-ovmf \
+                        tcpdump iputils \
+                        nfs-utils bridge-utils \
+                        git wget curl xz coreutils cpio gzip ca-certificates kmod dracut \
+                        iproute dnsmasq \
+                        guestfs-tools libguestfs dhcp-client cloud-utils-growpart
+                    # Installed qemu subpackages can lag behind qemu-kvm; a mismatch makes qemu abort.
+                    sudo dnf upgrade -y 'qemu*'
+                    if ! command -v rdmsr >/dev/null 2>&1; then
+                        echo "msr-tools is not packaged for openEuler. Building rdmsr and wrmsr from source."
+                        MSR_SRC="$(mktemp -d)"
+                        if git clone --depth 1 https://github.com/intel/msr-tools.git "${MSR_SRC}" \
+                            && gcc -O2 -o "${MSR_SRC}/rdmsr" "${MSR_SRC}/rdmsr.c" \
+                            && gcc -O2 -o "${MSR_SRC}/wrmsr" "${MSR_SRC}/wrmsr.c" \
+                            && sudo install -m 755 "${MSR_SRC}/rdmsr" "${MSR_SRC}/wrmsr" /usr/bin/; then
+                            echo "Installed rdmsr and wrmsr."
+                        else
+                            echo "WARNING: rdmsr could not be installed. The iommu_accelerated_guest_mode tests need it."
+                        fi
+                        rm -rf "${MSR_SRC}"
+                    fi
+                    sudo modprobe msr || true
+                elif [ "${OS_ID}" = "opencloudos" ]; then
+                    echo
+                    echo "OpenCloudOS detected."
+                    echo "Installing dependencies using dnf..."
+                    sudo dnf install -y \
+                        guestfs-tools qemu-img qemu-system-x86-core edk2-ovmf \
+                        wget curl xz coreutils ca-certificates openssh-clients
+                    sudo dnf install -y \
+                        libvirt libvirt-client libvirt-daemon-config-network dnsmasq \
+                        tcpdump nmap-ncat iproute iputils diffutils \
+                        git gcc make python3 python3-pip python3-devel
+                    # Extra packages the other dnf distros install. A package OpenCloudOS does not have is skipped.
+                    sudo dnf install -y --setopt=strict=0 \
+                        python3-setuptools python3-openpyxl attr numactl policycoreutils-python-utils \
+                        openssl-devel xz-devel libtool libvirt-devel virt-install libosinfo \
+                        nfs-utils bridge-utils cpio gzip kmod dracut dhcp-client cloud-utils-growpart \
+                        libguestfs seabios \
+                        || echo "WARNING: some optional packages could not be installed."
+                    # Installed qemu subpackages can lag behind; a mismatch makes qemu abort.
+                    sudo dnf upgrade -y 'qemu*' || echo "WARNING: qemu packages could not be upgraded."
+                    if ! command -v rdmsr >/dev/null 2>&1; then
+                        sudo dnf install -y msr-tools || true
+                    fi
+                    if ! command -v rdmsr >/dev/null 2>&1; then
+                        echo "msr-tools is not packaged for OpenCloudOS. Building rdmsr and wrmsr from source."
+                        MSR_SRC="$(mktemp -d)"
+                        if git clone --depth 1 https://github.com/intel/msr-tools.git "${MSR_SRC}" \
+                            && gcc -O2 -o "${MSR_SRC}/rdmsr" "${MSR_SRC}/rdmsr.c" \
+                            && gcc -O2 -o "${MSR_SRC}/wrmsr" "${MSR_SRC}/wrmsr.c" \
+                            && sudo install -m 755 "${MSR_SRC}/rdmsr" "${MSR_SRC}/wrmsr" /usr/bin/; then
+                            echo "Installed rdmsr and wrmsr."
+                        else
+                            echo "WARNING: rdmsr could not be installed. The iommu_accelerated_guest_mode tests need it."
+                        fi
+                        rm -rf "${MSR_SRC}"
+                    fi
+                    sudo modprobe msr || true
+                else
+                    echo
+                    echo "ERROR: Unsupported operating system."
+                    echo "Detected ID: ${ID}"
+                    echo "Detected NAME: ${NAME}"
+                    exit 1
+                fi
+
+                if ! python3 -c "import openpyxl" 2>/dev/null; then
+                    choose_pypi() {
+                        local candidate code candidates
+                        candidates="$(python3 -m pip config get global.index-url 2>/dev/null || true) https://pypi.org/simple https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.cloud.tencent.com/pypi/simple https://repo.huaweicloud.com/repository/pypi/simple"
+                        for candidate in ${candidates}; do
+                            [ -n "${candidate}" ] || continue
+                            code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 15 "${candidate}/setuptools/" || true)"
+                            case "${code}" in
+                                200|301|302)
+                                    printf '%s\n' "${candidate}"
+                                    return 0
+                                    ;;
+                            esac
+                        done
+                        return 1
+                    }
+                    PYPI_INDEX="$(choose_pypi)"
+                    if [ -z "${PYPI_INDEX}" ]; then
+                        echo "ERROR: no reachable Python package index."
+                        exit 1
+                    fi
+                    echo "Using Python package index: ${PYPI_INDEX}"
+                    sudo PIP_INDEX_URL="${PYPI_INDEX}" python3 -m pip install openpyxl
+                fi
+
+                choose_pypi() {
+                    local candidate code candidates
+                    candidates="$(python3 -m pip config get global.index-url 2>/dev/null || true) https://pypi.org/simple https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.cloud.tencent.com/pypi/simple https://repo.huaweicloud.com/repository/pypi/simple"
+                    for candidate in ${candidates}; do
+                        [ -n "${candidate}" ] || continue
+                        code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 15 "${candidate}/setuptools/" || true)"
+                        case "${code}" in
+                            200|301|302)
+                                printf '%s\n' "${candidate}"
+                                return 0
+                                ;;
+                        esac
+                    done
+                    return 1
+                }
+                PYPI_INDEX="$(choose_pypi)"
+                if [ -z "${PYPI_INDEX}" ]; then
+                    echo "ERROR: no reachable Python package index."
+                    exit 1
+                fi
+                echo "Using Python package index: ${PYPI_INDEX}"
+                if [ -f /etc/os-release ]; then
+                    . /etc/os-release
+                fi
+                OS_ID=$(echo "${ID:-}" | tr '[:upper:]' '[:lower:]')
+                cd /home/amd/elves
+                sudo PIP_INDEX_URL="${PYPI_INDEX}" python3 ./avocado-setup.py \
+                    --bootstrap \
+                    --enable-kvm \
+                    --install-deps \
+                    --no-download
+            '''
+        }
+    }
+
+    def createStageName = "Create Guest Image for ${kernelTitle}".toString()
+    def createSkipMarker = ".stage-skipped-${side}-image".toString()
+    stage(createStageName) {
+        node(params.NODE) {
+            sh "rm -f '${createSkipMarker}'"
+            withEnv([
+                "REBUILD_GUEST_IMAGE=${params.REBUILD_GUEST_IMAGE ? 'yes' : 'no'}",
+                "SKIP_MARKER=${createSkipMarker}"
+            ]) {
+            sh '''#!/bin/bash
+                if [ "$(id -u)" -eq 0 ]; then
+                    sudo() {
+                        while [ "$#" -gt 0 ]; do
+                            case "$1" in
+                                *=*)
+                                    export "$1"
+                                    shift
+                                    ;;
+                                -*)
+                                    shift
+                                    ;;
+                                *)
+                                    break
+                                    ;;
+                            esac
+                        done
+                        "$@"
+                    }
+                fi
+                set -e
+                if [ -f /etc/os-release ]; then
+                    . /etc/os-release
+                fi
+                OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                    OS_ID=velinux
+                fi
+                cd /home/amd/elves
+                if [ "${OS_ID}" = "ubuntu" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/resolute-server-cloudimg-amd64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/noble-server-cloudimg-amd64.qcow2"
+                    sudo rm -f "/home/amd/elves/ubuntu-24.04-server-cloudimg-amd64.qcow2" \
+                               "/home/amd/elves/ubuntu-noble-server-cloudimg-amd64.qcow2"
+                elif [ "${OS_ID}" = "velinux" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/veLinux-2.2-guest-x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/veLinux-2.2-guest-x86_64.qcow2"
+                elif [ "${OS_ID}" = "openeuler" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/openEuler-24.03-LTS-SP4-x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/openEuler-24.03-LTS-SP4-x86_64.qcow2"
+                elif [ "${OS_ID}" = "opencloudos" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/OpenCloudOS-GenericCloud-9.6-20261109.0.x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/OpenCloudOS-GenericCloud-9.6-20261109.0.x86_64.qcow2"
+                else
+                    SOURCE_IMAGE="/home/amd/elves/AnolisOS-guest-x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/AnolisOS-guest-x86_64.qcow2"
+                fi
+                guest_image_usable() {
+                    local img="$1" rc=0 osrel
+                    sudo test -f "${img}" || return 1
+                    sudo qemu-img info -f qcow2 "${img}" >/dev/null 2>&1 || return 1
+                    sudo qemu-img check "${img}" >/dev/null 2>&1 || rc=$?
+                    if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 3 ]; then
+                        return 1
+                    fi
+                    osrel="$(sudo LIBGUESTFS_BACKEND=direct virt-cat -a "${img}" /etc/os-release 2>/dev/null || true)"
+                    printf '%s\n' "${osrel}" | grep -q '^ID=' || return 1
+                    return 0
+                }
+                if [ "${REBUILD_GUEST_IMAGE:-no}" != "yes" ] && [ -f "${SOURCE_IMAGE}" ]; then
+                    if guest_image_usable "${SOURCE_IMAGE}"; then
+                        echo "Reusing the existing guest image: ${SOURCE_IMAGE}"
+                        ls -lh "${SOURCE_IMAGE}"
+                        echo "SKIPPED: the existing guest image is valid, so it is not created again."
+                        : > "${WORKSPACE}/${SKIP_MARKER}"
+                        exit 0
+                    fi
+                    echo "Existing guest image ${SOURCE_IMAGE} failed the check (not a valid qcow2 or no readable /etc/os-release). It will be rebuilt."
+                fi
+                echo "Building a new guest image: ${SOURCE_IMAGE}"
+                echo "Removing existing guest image"
+                sudo rm -f "${SOURCE_IMAGE}" "${TARGET_IMAGE}"
+                CREATE_RC=0
+                sudo LIBGUESTFS_BACKEND=direct bash create_guest_image.sh || CREATE_RC=$?
+                if [ "${CREATE_RC}" -ne 0 ]; then
+                    echo "ERROR: create_guest_image.sh failed (exit ${CREATE_RC}). Removing the unfinished image."
+                    sudo rm -f "${SOURCE_IMAGE}"
+                    exit "${CREATE_RC}"
+                fi
+                if [ ! -f "${SOURCE_IMAGE}" ]; then
+                    echo "ERROR: Guest image was not created: ${SOURCE_IMAGE}"
+                    exit 1
+                fi
+                if ! guest_image_usable "${SOURCE_IMAGE}"; then
+                    echo "ERROR: New guest image ${SOURCE_IMAGE} failed the check. Removing it."
+                    sudo rm -f "${SOURCE_IMAGE}"
+                    exit 1
+                fi
+                ls -lh "${SOURCE_IMAGE}"
+            '''
+            finishSkippableStage(createStageName, createSkipMarker)
+            }
+        }
+    }
+
+    stage("Prepare Guest Image for ${kernelTitle}") {
+        node(params.NODE) {
+            sh '''#!/bin/bash
+                if [ "$(id -u)" -eq 0 ]; then
+                    sudo() {
+                        while [ "$#" -gt 0 ]; do
+                            case "$1" in
+                                *=*)
+                                    export "$1"
+                                    shift
+                                    ;;
+                                -*)
+                                    shift
+                                    ;;
+                                *)
+                                    break
+                                    ;;
+                            esac
+                        done
+                        "$@"
+                    }
+                fi
+                set -e
+                set -o pipefail
+                if [ -f /etc/os-release ]; then
+                    . /etc/os-release
+                fi
+                OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                    OS_ID=velinux
+                fi
+                if [ "${OS_ID}" = "ubuntu" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/resolute-server-cloudimg-amd64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/noble-server-cloudimg-amd64.qcow2"
+                    GUEST_CFG="/home/amd/elves/config/tests/guest/qemu/AMD_elves.cfg"
+                elif [ "${OS_ID}" = "velinux" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/veLinux-2.2-guest-x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/veLinux-2.2-guest-x86_64.qcow2"
+                    GUEST_CFG="/home/amd/elves/config/tests/guest/qemu/veLinux_elves.cfg"
+                elif [ "${OS_ID}" = "openeuler" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/openEuler-24.03-LTS-SP4-x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/openEuler-24.03-LTS-SP4-x86_64.qcow2"
+                    GUEST_CFG="/home/amd/elves/config/tests/guest/qemu/openEuler_elves.cfg"
+                elif [ "${OS_ID}" = "opencloudos" ]; then
+                    SOURCE_IMAGE="/home/amd/elves/OpenCloudOS-GenericCloud-9.6-20261109.0.x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/OpenCloudOS-GenericCloud-9.6-20261109.0.x86_64.qcow2"
+                    GUEST_CFG="/home/amd/elves/config/tests/guest/qemu/OpenCloudOS_elves.cfg"
+                else
+                    SOURCE_IMAGE="/home/amd/elves/AnolisOS-guest-x86_64.qcow2"
+                    TARGET_IMAGE="/VT_BUILD/AnolisOS-guest-x86_64.qcow2"
+                    GUEST_CFG="/home/amd/elves/config/tests/guest/qemu/Anolis_elves.cfg"
+                fi
+                if [ ! -f "${SOURCE_IMAGE}" ]; then
+                    echo "ERROR: guest image is missing: ${SOURCE_IMAGE}. Run Create Guest Image first."
+                    exit 1
+                fi
+                sudo mkdir -p /VT_BUILD
+
+                RELEASE="$(uname -r)"
+                VMLINUZ="/boot/vmlinuz-${RELEASE}"
+                MODULES="/lib/modules/${RELEASE}"
+                GUEST_INITRD="/home/amd/kernel_build_details/guest-initramfs-${RELEASE}.img"
+                for need in "${VMLINUZ}" "${MODULES}" "${GUEST_INITRD}" "${SOURCE_IMAGE}" "${GUEST_CFG}"; do
+                    if [ ! -e "${need}" ]; then
+                        echo "ERROR: required path is missing: ${need}"
+                        exit 1
+                    fi
+                done
+
+                STAMP_PATH=".elves-kernel-stamp"
+                HOST_STAMP="$(sudo sha256sum "${VMLINUZ}" | cut -d' ' -f1)"
+                read_stamp_nbd() {
+                    local img="$1" fmt="" candidate="" nbd="" part="" mnt="" stamp=""
+                    sudo modprobe nbd max_part=16
+                    fmt="$(qemu-img info --output=json "${img}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["format"])')"
+                    for candidate in /dev/nbd{0..15}; do
+                        if [ ! -b "${candidate}" ]; then
+                            continue
+                        fi
+                        if [ "$(sudo blockdev --getsize64 "${candidate}" 2>/dev/null || echo 1)" != "0" ]; then
+                            continue
+                        fi
+                        if sudo qemu-nbd --connect "${candidate}" --read-only --format "${fmt}" "${img}"; then
+                            nbd="${candidate}"
+                            break
+                        fi
+                    done
+                    if [ -z "${nbd}" ]; then
+                        return 0
+                    fi
+                    sudo partprobe "${nbd}" >/dev/null 2>&1 || true
+                    sudo udevadm settle >/dev/null 2>&1 || true
+                    mnt="$(mktemp -d /tmp/jenkins-stamp-mnt.XXXXXX)"
+                    for part in "${nbd}"p*; do
+                        if [ ! -b "${part}" ]; then
+                            continue
+                        fi
+                        if sudo mount -o ro "${part}" "${mnt}" 2>/dev/null || sudo mount -o ro,nouuid "${part}" "${mnt}" 2>/dev/null; then
+                            if [ -f "${mnt}/lib/modules/${RELEASE}/${STAMP_PATH}" ]; then
+                                stamp="$(sudo cat "${mnt}/lib/modules/${RELEASE}/${STAMP_PATH}")"
+                            fi
+                            sudo umount "${mnt}" || sudo umount -l "${mnt}" || true
+                            if [ -n "${stamp}" ]; then
+                                break
+                            fi
+                        fi
+                    done
+                    sudo qemu-nbd --disconnect "${nbd}" >/dev/null 2>&1 || true
+                    rmdir "${mnt}" 2>/dev/null || true
+                    printf '%s' "${stamp}"
+                }
+                ROOT_FILE="/tmp/jenkins-guest-root.env"
+                FS_CSV="/tmp/jenkins-guest-filesystems.csv"
+                NBD_LIST="/tmp/jenkins-guest-nbd.txt"
+                # Earlier runs may have left these files owned by another user (for example root); /tmp does not let
+                # a normal user replace them, so remove them with sudo.
+                sudo rm -f "${ROOT_FILE}" "${FS_CSV}" "${NBD_LIST}" /tmp/jenkins-guestfs.err \
+                    /tmp/jenkins-guest-image-kernel /tmp/jenkins-image-kernel-list.txt /tmp/jenkins-guest.cfg
+                NBD=""
+                MNT=""
+                cleanup_guest() {
+                    if [ -n "${MNT}" ] && mountpoint -q "${MNT}"; then
+                        sudo umount "${MNT}" || sudo umount -l "${MNT}" || true
+                    fi
+                    if [ -n "${NBD}" ]; then
+                        sudo qemu-nbd --disconnect "${NBD}" >/dev/null 2>&1 || true
+                    fi
+                    if [ -n "${MNT}" ]; then
+                        rmdir "${MNT}" 2>/dev/null || true
+                    fi
+                }
+                trap cleanup_guest EXIT
+
+                METHOD=""
+                if sudo LIBGUESTFS_BACKEND=direct virt-filesystems --csv --long --uuid --filesystems -a "${SOURCE_IMAGE}" >"${FS_CSV}" 2>/tmp/jenkins-guestfs.err; then
+                    if [ -s "${FS_CSV}" ]; then
+                        METHOD=guestfs
+                    fi
+                fi
+                IMAGE_STAMP=""
+                if [ "${METHOD}" = "guestfs" ]; then
+                    IMAGE_STAMP="$(sudo LIBGUESTFS_BACKEND=direct guestfish --ro -a "${SOURCE_IMAGE}" -i cat "/lib/modules/${RELEASE}/${STAMP_PATH}" 2>/dev/null || true)"
+                else
+                    IMAGE_STAMP="$(read_stamp_nbd "${SOURCE_IMAGE}")"
+                fi
+                NEED_INJECT=yes
+                if [ "${IMAGE_STAMP}" = "${HOST_STAMP}" ]; then
+                    NEED_INJECT=no
+                fi
+                if [ "${NEED_INJECT}" = yes ]; then
+                    echo "Guest image does not have kernel ${RELEASE}. Adding its modules."
+                    NEED_BYTES="$(sudo stat -c '%s' "${SOURCE_IMAGE}")"
+                    FREE_BYTES="$(df -B1 --output=avail "$(dirname "${SOURCE_IMAGE}")" | tail -n 1 | tr -d ' ')"
+                    if [ "${FREE_BYTES}" -lt $((NEED_BYTES + 1073741824)) ]; then
+                        echo "ERROR: not enough free space next to ${SOURCE_IMAGE} for a working copy."
+                        exit 1
+                    fi
+                    WORK_IMAGE="${SOURCE_IMAGE}.updating"
+                    sudo rm -f "${WORK_IMAGE}"
+                    sudo cp -p "${SOURCE_IMAGE}" "${WORK_IMAGE}"
+                else
+                    echo "Guest image already has kernel ${RELEASE}. Reusing ${SOURCE_IMAGE}."
+                    WORK_IMAGE="${SOURCE_IMAGE}"
+                fi
+                if [ "${METHOD}" = "guestfs" ]; then
+                    echo "Reading the guest filesystem with libguestfs"
+                    export FS_CSV ROOT_FILE
+                    python3 - <<'PY'
+import csv
+import os
+import re
+
+def virtio_root(name):
+    base = name.rsplit("/", 1)[-1]
+    part = re.search(r"p([0-9]+)$", base)
+    if part:
+        return "/dev/vda%s" % part.group(1)
+    part = re.search(r"^[a-z]+([0-9]+)$", base)
+    if part and not re.match(r"nbd[0-9]+$", base):
+        return "/dev/vda%s" % part.group(1)
+    if re.match(r"^(sd[a-z]|vd[a-z]|xvd[a-z])$", base):
+        return "/dev/vda"
+    raise SystemExit("ERROR: cannot map %s to a virtio disk" % name)
+
+def choose(rows):
+    best = None
+    for row in rows:
+        lowered = {(key or "").lower(): (value or "") for key, value in row.items()}
+        vfs = (lowered.get("vfs") or lowered.get("fstype") or "").lower()
+        if vfs not in ("ext2", "ext3", "ext4", "xfs", "btrfs"):
+            continue
+        size = int(lowered.get("size") or "0")
+        if best is None or size > best[0]:
+            best = (size, lowered, vfs)
+    if best is None:
+        raise SystemExit("ERROR: no ext, xfs, or btrfs filesystem was found in the guest image")
+    row = best[1]
+    name = row.get("name") or ""
+    label = (row.get("label") or "").strip()
+    uuid = (row.get("uuid") or "").strip()
+    spec_device = virtio_root(name)
+    if label and label != "-" and re.fullmatch(r"[A-Za-z0-9._+-]+", label):
+        spec = "root=LABEL=%s" % label
+    elif uuid and uuid != "-" and re.fullmatch(r"[0-9A-Fa-f-]+", uuid):
+        spec = "root=UUID=%s" % uuid
+    else:
+        spec = "root=%s" % spec_device
+    return spec, best[2], name
+
+with open(os.environ["FS_CSV"], newline="") as handle:
+    rows = list(csv.DictReader(handle))
+spec, fstype, name = choose(rows)
+append = (
+    spec
+    + " rw console=ttyS0,115200n8 earlyprintk=ttyS0,115200"
+    + " net.ifnames=0 biosdevname=0 movable_node swiotlb=65536"
+)
+with open(os.environ["ROOT_FILE"], "w") as handle:
+    nl = chr(10)
+    handle.write("GUEST_APPEND=%s%sFSTYPE=%s%sIMAGE_DEV=%s%s" % (append, nl, fstype, nl, name, nl))
+print("Guest root: %s" % spec)
+print("Image filesystem: %s %s" % (name, fstype))
+PY
+                    : > /tmp/jenkins-image-kernel-list.txt
+                    sudo LIBGUESTFS_BACKEND=direct guestfish --ro -a "${WORK_IMAGE}" -i <<'EOF' > /tmp/jenkins-image-kernel-list.txt || true
+find /boot
+find /lib/modules
+EOF
+                    export RELEASE
+                    python3 - <<'PY'
+import os
+from pathlib import Path
+host = os.environ["RELEASE"]
+found = []
+modules = []
+for raw in Path("/tmp/jenkins-image-kernel-list.txt").read_text(errors="replace").splitlines():
+    line = raw.strip()
+    if "->" in line and line.split("->", 1)[0].rstrip().endswith("vmlinuz"):
+        target = line.split("->", 1)[1].strip().rsplit("/", 1)[-1]
+        if target.startswith("vmlinuz-"):
+            found.append(target[len("vmlinuz-"):])
+        continue
+    name = line.rstrip("/").rsplit("/", 1)[-1]
+    if name.startswith("vmlinuz-"):
+        found.append(name[len("vmlinuz-"):])
+    elif "/lib/modules/" in line:
+        top = line.split("/lib/modules/", 1)[1].strip("/").split("/", 1)[0]
+        if top and top not in (host, "kernel"):
+            modules.append(top)
+choice = ""
+for item in found + modules:
+    if item != host and "rescue" not in item:
+        choice = item
+        break
+out = Path("/tmp/jenkins-guest-image-kernel")
+if choice:
+    out.write_text(choice + chr(10))
+    print("Guest image kernel: %s" % choice)
+else:
+    out.write_text("")
+    print("Guest image kernel was not found.")
+PY
+                    if [ -s /tmp/jenkins-guest-image-kernel ]; then
+                        sudo cp /tmp/jenkins-guest-image-kernel /home/amd/kernel_build_details/guest-image-kernel
+                        sudo chmod 644 /home/amd/kernel_build_details/guest-image-kernel
+                    else
+                        sudo rm -f /home/amd/kernel_build_details/guest-image-kernel
+                    fi
+                    if [ "${NEED_INJECT}" = yes ]; then
+                        echo "Copying ${MODULES} into the guest image"
+                        sudo LIBGUESTFS_BACKEND=direct virt-customize -a "${WORK_IMAGE}" \
+                            --run-command "rm -rf '/lib/modules/${RELEASE}'"
+                        sudo LIBGUESTFS_BACKEND=direct virt-copy-in -a "${WORK_IMAGE}" \
+                            "${MODULES}" /lib/modules
+                        sudo LIBGUESTFS_BACKEND=direct virt-customize -a "${WORK_IMAGE}" \
+                            --write "/lib/modules/${RELEASE}/${STAMP_PATH}:${HOST_STAMP}"
+                    fi
+                else
+                    echo "libguestfs could not inspect ${WORK_IMAGE}. Using qemu-nbd."
+                    if [ -s /tmp/jenkins-guestfs.err ]; then
+                        cat /tmp/jenkins-guestfs.err
+                    fi
+                    if ! command -v qemu-nbd >/dev/null 2>&1; then
+                        echo "ERROR: qemu-nbd is required when libguestfs cannot read the guest image."
+                        exit 1
+                    fi
+                    sudo modprobe nbd max_part=16
+                    FMT="$(qemu-img info --output=json "${WORK_IMAGE}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["format"])')"
+                    for candidate in /dev/nbd{0..15}; do
+                        if [ ! -b "${candidate}" ]; then
+                            continue
+                        fi
+                        size="$(sudo blockdev --getsize64 "${candidate}" 2>/dev/null || echo 1)"
+                        if [ "${size}" != "0" ]; then
+                            continue
+                        fi
+                        if sudo qemu-nbd --connect "${candidate}" --format "${FMT}" "${WORK_IMAGE}"; then
+                            NBD="${candidate}"
+                            break
+                        fi
+                    done
+                    if [ -z "${NBD}" ]; then
+                        echo "ERROR: no free NBD device could be connected to ${WORK_IMAGE}"
+                        exit 1
+                    fi
+                    echo "Connected ${WORK_IMAGE} to ${NBD}"
+                    ready=0
+                    for _try in 1 2 3 4 5 6 7 8; do
+                        sudo partprobe "${NBD}" >/dev/null 2>&1 || true
+                        sudo udevadm settle >/dev/null 2>&1 || true
+                        if lsblk -n -o FSTYPE "${NBD}" | grep -Eq 'ext[234]|xfs|btrfs'; then
+                            ready=1
+                            break
+                        fi
+                        sleep 1
+                    done
+                    if [ "${ready}" -ne 1 ]; then
+                        echo "ERROR: no Linux filesystem appeared on ${NBD}"
+                        sudo lsblk "${NBD}" || true
+                        exit 1
+                    fi
+                    lsblk -b -P -o NAME,SIZE,FSTYPE,LABEL,UUID "${NBD}" > "${NBD_LIST}"
+                    export NBD_LIST ROOT_FILE NBD
+                    python3 - <<'PY'
+import os
+import re
+
+def virtio_root(name):
+    base = name.rsplit("/", 1)[-1]
+    part = re.search(r"p([0-9]+)$", base)
+    if part:
+        return "/dev/vda%s" % part.group(1)
+    part = re.search(r"^[a-z]+([0-9]+)$", base)
+    if part and not re.match(r"nbd[0-9]+$", base):
+        return "/dev/vda%s" % part.group(1)
+    if re.match(r"^(sd[a-z]|vd[a-z]|xvd[a-z])$", base):
+        return "/dev/vda"
+    raise SystemExit("ERROR: cannot map %s to a virtio disk" % name)
+
+def fields_of(line):
+    return {key.lower(): value for key, value in re.findall(r'([A-Za-z0-9_]+)="([^"]*)"', line)}
+
+best = None
+with open(os.environ["NBD_LIST"]) as handle:
+    for line in handle:
+        row = fields_of(line)
+        vfs = (row.get("fstype") or "").lower()
+        if vfs not in ("ext2", "ext3", "ext4", "xfs", "btrfs"):
+            continue
+        size = int(row.get("size") or "0")
+        if best is None or size > best[0]:
+            best = (size, row, vfs)
+if best is None:
+    raise SystemExit("ERROR: no ext, xfs, or btrfs filesystem was found in the guest image")
+row = best[1]
+name = row.get("name") or ""
+label = (row.get("label") or "").strip()
+uuid = (row.get("uuid") or "").strip()
+spec_device = virtio_root(name)
+if label and label != "-" and re.fullmatch(r"[A-Za-z0-9._+-]+", label):
+    spec = "root=LABEL=%s" % label
+elif uuid and uuid != "-" and re.fullmatch(r"[0-9A-Fa-f-]+", uuid):
+    spec = "root=UUID=%s" % uuid
+else:
+    spec = "root=%s" % spec_device
+append = (
+    spec
+    + " rw console=ttyS0,115200n8 earlyprintk=ttyS0,115200"
+    + " net.ifnames=0 biosdevname=0 movable_node swiotlb=65536"
+)
+nbd = os.environ["NBD"].rsplit("/", 1)[-1]
+mount_dev = "/dev/" + name if name.startswith(nbd) else name
+with open(os.environ["ROOT_FILE"], "w") as handle:
+    nl = chr(10)
+    handle.write("GUEST_APPEND=%s%sFSTYPE=%s%sMOUNT_DEV=%s%s" % (append, nl, best[2], nl, mount_dev, nl))
+print("Guest root: %s" % spec)
+print("Host mount: %s %s" % (mount_dev, best[2]))
+PY
+                    GUEST_APPEND="$(sed -n 's/^GUEST_APPEND=//p' "${ROOT_FILE}")"
+                    FSTYPE="$(sed -n 's/^FSTYPE=//p' "${ROOT_FILE}")"
+                    MOUNT_DEV="$(sed -n 's/^MOUNT_DEV=//p' "${ROOT_FILE}")"
+                    if [ -z "${MOUNT_DEV}" ] || [ ! -b "${MOUNT_DEV}" ]; then
+                        echo "ERROR: guest filesystem device was not found: ${MOUNT_DEV}"
+                        exit 1
+                    fi
+                    : > /tmp/jenkins-image-kernel-list.txt
+                    SCAN="$(mktemp -d /tmp/jenkins-image-scan.XXXXXX)"
+                    for part in "${NBD}"p*; do
+                        if [ ! -b "${part}" ]; then
+                            continue
+                        fi
+                        if sudo mount -o ro,nouuid "${part}" "${SCAN}" 2>/dev/null || sudo mount -o ro "${part}" "${SCAN}" 2>/dev/null; then
+                            if [ -d "${SCAN}/boot" ]; then
+                                sudo find "${SCAN}/boot" -maxdepth 2 -name 'vmlinuz*' -printf '%p\n' 2>/dev/null | sed "s|^${SCAN}||" >> /tmp/jenkins-image-kernel-list.txt || true
+                            fi
+                            if [ -d "${SCAN}/lib/modules" ]; then
+                                sudo find "${SCAN}/lib/modules" -mindepth 1 -maxdepth 1 -type d -printf '/lib/modules/%f\n' >> /tmp/jenkins-image-kernel-list.txt || true
+                            fi
+                            sudo umount "${SCAN}" || sudo umount -l "${SCAN}" || true
+                        fi
+                    done
+                    rmdir "${SCAN}"
+                    export RELEASE
+                    python3 - <<'PY'
+import os
+from pathlib import Path
+host = os.environ["RELEASE"]
+found = []
+modules = []
+for raw in Path("/tmp/jenkins-image-kernel-list.txt").read_text(errors="replace").splitlines():
+    line = raw.strip()
+    if "->" in line and line.split("->", 1)[0].rstrip().endswith("vmlinuz"):
+        target = line.split("->", 1)[1].strip().rsplit("/", 1)[-1]
+        if target.startswith("vmlinuz-"):
+            found.append(target[len("vmlinuz-"):])
+        continue
+    name = line.rstrip("/").rsplit("/", 1)[-1]
+    if name.startswith("vmlinuz-"):
+        found.append(name[len("vmlinuz-"):])
+    elif line.startswith("/lib/modules/"):
+        top = line.split("/lib/modules/", 1)[1].strip("/").split("/", 1)[0]
+        if top and top not in (host, "kernel"):
+            modules.append(top)
+choice = ""
+for item in found + modules:
+    if item != host and "rescue" not in item:
+        choice = item
+        break
+out = Path("/tmp/jenkins-guest-image-kernel")
+if choice:
+    out.write_text(choice + chr(10))
+    print("Guest image kernel: %s" % choice)
+else:
+    out.write_text("")
+    print("Guest image kernel was not found.")
+PY
+                    if [ -s /tmp/jenkins-guest-image-kernel ]; then
+                        sudo cp /tmp/jenkins-guest-image-kernel /home/amd/kernel_build_details/guest-image-kernel
+                        sudo chmod 644 /home/amd/kernel_build_details/guest-image-kernel
+                    else
+                        sudo rm -f /home/amd/kernel_build_details/guest-image-kernel
+                    fi
+                    if [ "${NEED_INJECT}" = yes ]; then
+                        MNT="$(mktemp -d /tmp/jenkins-guest-mnt.XXXXXX)"
+                        echo "Copying ${MODULES} into ${MOUNT_DEV}"
+                        if [ "${FSTYPE}" = "xfs" ]; then
+                            sudo mount -o nouuid "${MOUNT_DEV}" "${MNT}"
+                        else
+                            sudo mount "${MOUNT_DEV}" "${MNT}"
+                        fi
+                        sudo mkdir -p "${MNT}/lib/modules"
+                        sudo rm -rf "${MNT}/lib/modules/${RELEASE}"
+                        sudo cp -a "${MODULES}" "${MNT}/lib/modules/"
+                        printf '%s\n' "${HOST_STAMP}" | sudo tee "${MNT}/lib/modules/${RELEASE}/${STAMP_PATH}" >/dev/null
+                        sudo sync
+                        sudo umount "${MNT}"
+                        MNT_DONE="${MNT}"
+                        MNT=""
+                        rmdir "${MNT_DONE}"
+                    else
+                        echo "Guest image already has kernel ${RELEASE}; module copy skipped."
+                    fi
+                    sudo qemu-nbd --disconnect "${NBD}" >/dev/null
+                    NBD=""
+                fi
+
+                if [ "${NEED_INJECT}" = yes ]; then
+                    sudo sync
+                    sudo mv -f "${WORK_IMAGE}" "${SOURCE_IMAGE}"
+                    echo "Updated guest image with kernel ${RELEASE}: ${SOURCE_IMAGE}"
+                fi
+
+                NEED_COPY=no
+                if ! sudo test -f "${TARGET_IMAGE}"; then
+                    NEED_COPY=yes
+                elif [ "$(sudo stat -c '%s %Y' "${SOURCE_IMAGE}")" != "$(sudo stat -c '%s %Y' "${TARGET_IMAGE}")" ]; then
+                    NEED_COPY=yes
+                fi
+                if [ "${NEED_COPY}" = yes ]; then
+                    NEED_BYTES="$(sudo stat -c '%s' "${SOURCE_IMAGE}")"
+                    FREE_BYTES="$(df -B1 --output=avail /VT_BUILD | tail -n 1 | tr -d ' ')"
+                    if [ "${FREE_BYTES}" -lt $((NEED_BYTES + 1073741824)) ]; then
+                        echo "ERROR: not enough free space in /VT_BUILD for ${TARGET_IMAGE}."
+                        exit 1
+                    fi
+                    echo "Copying ${SOURCE_IMAGE} to ${TARGET_IMAGE}"
+                    sudo cp -p "${SOURCE_IMAGE}" "${TARGET_IMAGE}.partial"
+                    sudo mv -f "${TARGET_IMAGE}.partial" "${TARGET_IMAGE}"
+                else
+                    echo "VT_BUILD copy is up to date: ${TARGET_IMAGE}"
+                fi
+                sudo chmod 644 "${TARGET_IMAGE}"
+                ls -lh "${TARGET_IMAGE}"
+
+                if [ ! -s "${ROOT_FILE}" ]; then
+                    echo "ERROR: guest root was not detected."
+                    exit 1
+                fi
+                GUEST_APPEND="$(sed -n 's/^GUEST_APPEND=//p' "${ROOT_FILE}")"
+                if [ -z "${GUEST_APPEND}" ]; then
+                    echo "ERROR: guest kernel command line is empty."
+                    exit 1
+                fi
+                printf '%s\n' "${GUEST_APPEND}" | sudo tee /home/amd/kernel_build_details/guest-append >/dev/null
+                sudo chmod 644 /home/amd/kernel_build_details/guest-append
+                echo "Guest command line: ${GUEST_APPEND}"
+
+                export GUEST_CFG VMLINUZ GUEST_INITRD GUEST_APPEND
+                python3 - <<'PY'
+import os
+from pathlib import Path
+cfg = Path(os.environ["GUEST_CFG"])
+start = "# BEGIN Jenkins guest kernel"
+end = "# END Jenkins guest kernel"
+block = [
+    start,
+    "kernel = %s" % os.environ["VMLINUZ"],
+    "initrd = %s" % os.environ["GUEST_INITRD"],
+    "kernel_params = '%s'" % os.environ["GUEST_APPEND"],
+    end,
+]
+lines = cfg.read_text().splitlines()
+kept = []
+skip = False
+drop_blank = False
+for line in lines:
+    if line.strip() == start:
+        if kept and kept[-1].strip() == "":
+            kept.pop()
+        skip = True
+        continue
+    if skip:
+        if line.strip() == end:
+            skip = False
+            drop_blank = True
+        continue
+    if drop_blank and line.strip() == "":
+        drop_blank = False
+        continue
+    drop_blank = False
+    kept.append(line)
+joined = []
+for index, line in enumerate(kept):
+    joined.append(line)
+    if line.strip() == "kernel =":
+        nxt = kept[index + 1].strip() if index + 1 < len(kept) else ""
+        if nxt != "initrd =":
+            indent = line[:len(line) - len(line.lstrip())]
+            joined.append(indent + "initrd =")
+insert_at = 0
+for index, line in enumerate(joined):
+    if line.lstrip().startswith("#kernel_params"):
+        insert_at = index
+        break
+    if line.startswith("qemu_binary") or line.startswith("image_format"):
+        insert_at = index + 1
+joined[insert_at:insert_at] = block + [""]
+updated = Path("/tmp/jenkins-guest.cfg")
+updated.write_text(chr(10).join(joined) + chr(10))
+print("Updated guest config: %s" % cfg)
+PY
+                sudo cp /tmp/jenkins-guest.cfg "${GUEST_CFG}"
+                sudo chmod 644 "${GUEST_CFG}"
+                echo "Guest config: ${GUEST_CFG}"
+            '''
+        }
+    }
+
+    stage("Verify Guest Boot for ${kernelTitle}") {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_SLOT=${side}",
+                "BOOT_LOG_NAME=${bootLog}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    if [ -f /etc/os-release ]; then
+                        . /etc/os-release
+                    fi
+                    OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                    if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                        OS_ID=velinux
+                    fi
+                    BOOT_LOG="${WORKSPACE}/${BOOT_LOG_NAME}"
+                    BOOT_TIMEOUT=180
+                    OVMF_VARS=""
+                    : > "${BOOT_LOG}"
+                    RELEASE="$(uname -r)"
+                    if [ -f /home/amd/kernel_build_details/guest-vmlinuz ]; then
+                        VMLINUZ="$(cat /home/amd/kernel_build_details/guest-vmlinuz)"
+                        GUEST_INITRD="$(cat /home/amd/kernel_build_details/guest-initrd)"
+                        GUEST_APPEND="$(cat /home/amd/kernel_build_details/guest-append)"
+                        if [ ! -f "${VMLINUZ}" ] || [ ! -f "${GUEST_INITRD}" ] || [ -z "${GUEST_APPEND}" ]; then
+                            echo "ERROR: guest kernel, initramfs, or command line is missing."
+                            exit 1
+                        fi
+                        echo "Direct boot kernel: ${VMLINUZ}"
+                        echo "Direct boot initrd: ${GUEST_INITRD}"
+                        echo "Direct boot append: ${GUEST_APPEND}"
+                    fi
+
+                    BIOS=""
+                    if [ "${OS_ID}" = "ubuntu" ]; then
+                        TARGET_IMAGE="/VT_BUILD/noble-server-cloudimg-amd64.qcow2"
+                        BIOS="/usr/local/OVMF_X64/OVMF.fd"
+                        LOGIN_PROMPT="ubuntu login:"
+                    elif [ "${OS_ID}" = "velinux" ]; then
+                        TARGET_IMAGE="/VT_BUILD/veLinux-2.2-guest-x86_64.qcow2"
+                        LOGIN_PROMPT="velinux login:"
+                    elif [ "${OS_ID}" = "openeuler" ]; then
+                        TARGET_IMAGE="/VT_BUILD/openEuler-24.03-LTS-SP4-x86_64.qcow2"
+                        LOGIN_PROMPT="login:"
+                    elif [ "${OS_ID}" = "opencloudos" ]; then
+                        TARGET_IMAGE="/VT_BUILD/OpenCloudOS-GenericCloud-9.6-20261109.0.x86_64.qcow2"
+                        # UEFI guest: split OVMF firmware (code file plus a private copy of the vars file).
+                        for OVMF_DIR in /usr/share/OVMF /usr/share/edk2/ovmf /usr/share/edk2/x64; do
+                            if [ -f "${OVMF_DIR}/OVMF_CODE.fd" ] && [ -f "${OVMF_DIR}/OVMF_VARS.fd" ]; then
+                                BIOS="${OVMF_DIR}/OVMF_CODE.fd"
+                                OVMF_VARS_TEMPLATE="${OVMF_DIR}/OVMF_VARS.fd"
+                                break
+                            fi
+                        done
+                        if [ -z "${BIOS}" ]; then
+                            echo "ERROR: OVMF_CODE.fd and OVMF_VARS.fd were not found. Install edk2-ovmf."
+                            exit 1
+                        fi
+                        OVMF_VARS=$(mktemp /tmp/OVMF_VARS.XXXXXX.fd)
+                        LOGIN_PROMPT="login:"
+                    else
+                        TARGET_IMAGE="/VT_BUILD/AnolisOS-guest-x86_64.qcow2"
+                        BIOS="/usr/share/edk2/ovmf/OVMF_CODE.fd"
+                        OVMF_VARS_TEMPLATE="/usr/share/edk2/ovmf/OVMF_VARS.fd"
+                        OVMF_VARS=$(mktemp /tmp/OVMF_VARS.XXXXXX.fd)
+                        LOGIN_PROMPT="localhost login:"
+                    fi
+
+                    cleanup_qemu() {
+                        if [ -n "${QEMU_PID:-}" ] && sudo kill -0 "${QEMU_PID}" 2>/dev/null; then
+                            sudo kill "${QEMU_PID}" 2>/dev/null || true
+                            wait "${QEMU_PID}" 2>/dev/null || true
+                        fi
+                        rm -f "${OVMF_VARS}"
+                    }
+
+                    if [ ! -f "${TARGET_IMAGE}" ]; then
+                        echo "ERROR: Guest image is missing: ${TARGET_IMAGE}"
+                        exit 1
+                    fi
+                    if [ -n "${BIOS}" ] && [ ! -f "${BIOS}" ]; then
+                        echo "ERROR: Guest firmware is missing: ${BIOS}"
+                        exit 1
+                    fi
+
+                    if [ "${OS_ID}" = "velinux" ] || [ "${OS_ID}" = "openeuler" ]; then
+                        echo "Booting ${OS_ID} guest with the host kernel ${VMLINUZ}"
+                        sudo /usr/bin/qemu-system-x86_64 \
+                            -name elves-boot-check \
+                            -machine q35,accel=kvm \
+                            -cpu host \
+                            -smp 2 \
+                            -m 2048 \
+                            -kernel "${VMLINUZ}" \
+                            -initrd "${GUEST_INITRD}" \
+                            -append "${GUEST_APPEND}" \
+                            -nographic \
+                            -drive file="${TARGET_IMAGE}",if=virtio,format=qcow2,snapshot=on \
+                            >>"${BOOT_LOG}" 2>&1 &
+                    elif [ "${OS_ID}" = "anolis" ] || [ "${OS_ID}" = "opencloudos" ]; then
+                        echo "Booting ${OS_ID} guest (UEFI) with the host kernel ${VMLINUZ}"
+                        cp "${OVMF_VARS_TEMPLATE}" "${OVMF_VARS}"
+                        sudo /usr/bin/qemu-system-x86_64 \
+                            -name elves-boot-check \
+                            -machine q35,accel=kvm \
+                            -cpu host \
+                            -smp 2 \
+                            -m 2048 \
+                            -kernel "${VMLINUZ}" \
+                            -initrd "${GUEST_INITRD}" \
+                            -append "${GUEST_APPEND}" \
+                            -nographic \
+                            -drive if=pflash,format=raw,readonly=on,file="${BIOS}" \
+                            -drive if=pflash,format=raw,file="${OVMF_VARS}" \
+                            -drive file="${TARGET_IMAGE}",if=virtio,format=qcow2,snapshot=on \
+                            >>"${BOOT_LOG}" 2>&1 &
+                    else
+                        sudo /usr/bin/qemu-system-x86_64 \
+                            -name elves-boot-check \
+                            -machine q35,accel=kvm \
+                            -cpu host \
+                            -smp 2 \
+                            -m 2048 \
+                            -kernel "${VMLINUZ}" \
+                            -initrd "${GUEST_INITRD}" \
+                            -append "${GUEST_APPEND}" \
+                            -nographic \
+                            -bios "${BIOS}" \
+                            -drive file="${TARGET_IMAGE}",if=virtio,format=qcow2,snapshot=on \
+                            >>"${BOOT_LOG}" 2>&1 &
+                    fi
+
+                    QEMU_PID=$!
+                    START_TIME=$(date +%s)
+                    BOOT_OK=0
+                    while true; do
+                        if grep -Fq "${LOGIN_PROMPT}" "${BOOT_LOG}"; then
+                            echo "Guest reached ${LOGIN_PROMPT}"
+                            if grep -Fq "${RELEASE}" "${BOOT_LOG}"; then
+                                echo "Guest boot log contains ${RELEASE}"
+                                BOOT_OK=1
+                            else
+                                echo "ERROR: guest reached login but the log does not contain ${RELEASE}"
+                            fi
+                            break
+                        fi
+                        if ! sudo kill -0 "${QEMU_PID}" 2>/dev/null; then
+                            echo "ERROR: QEMU exited before login."
+                            wait "${QEMU_PID}" || true
+                            break
+                        fi
+                        if grep -Eq "Kernel panic|X64 Exception Type|could not load PC BIOS" "${BOOT_LOG}"; then
+                            echo "ERROR: guest crashed during boot."
+                            break
+                        fi
+                        ELAPSED=$(( $(date +%s) - START_TIME ))
+                        if [ "${ELAPSED}" -ge "${BOOT_TIMEOUT}" ]; then
+                            echo "ERROR: Guest did not reach login within ${BOOT_TIMEOUT} seconds."
+                            break
+                        fi
+                        sleep 1
+                    done
+                    cleanup_qemu
+                    echo "Host uname -r: ${RELEASE}"
+                    grep -m1 -o 'Linux version [^ ]*' "${BOOT_LOG}" || echo "No kernel banner found in the boot log."
+                    if [ "${BOOT_OK}" -ne 1 ]; then
+                        echo "Last 40 lines of ${BOOT_LOG}:"
+                        tail -n 40 "${BOOT_LOG}" || true
+                        exit 1
+                    fi
+                    IMAGE_KERNEL_FILE="/home/amd/kernel_build_details/guest-image-kernel"
+                    if [ -f "${IMAGE_KERNEL_FILE}" ]; then
+                        IMAGE_KERNEL="$(tr -d '[:space:]' < "${IMAGE_KERNEL_FILE}")"
+                        if [ -n "${IMAGE_KERNEL}" ] && ! grep -Fq "${IMAGE_KERNEL}" "${BOOT_LOG}"; then
+                            printf 'Kernel %s\n' "${IMAGE_KERNEL}" >> "${BOOT_LOG}"
+                            echo "Appended guest image kernel to boot log: Kernel ${IMAGE_KERNEL}"
+                        fi
+                    fi
+                '''
+            }
+        }
+    }
+
+    stage("Run ELVES Virtualization on ${kernelTitle}") {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_SLOT=${side}",
+                "VIRT_LOG_NAME=${virtLog}",
+                "GUEST_OS_OVERRIDE=${(params.GUEST_OS ?: '').trim()}"
+            ]) {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    sh '''#!/bin/bash
+                        if [ "$(id -u)" -eq 0 ]; then
+                            sudo() {
+                                while [ "$#" -gt 0 ]; do
+                                    case "$1" in
+                                        *=*)
+                                            export "$1"
+                                            shift
+                                            ;;
+                                        -*)
+                                            shift
+                                            ;;
+                                        *)
+                                            break
+                                            ;;
+                                    esac
+                                done
+                                "$@"
+                            }
+                        fi
+                        set -o pipefail
+                        if [ -f /etc/os-release ]; then
+                            . /etc/os-release
+                        fi
+                        OS_ID=$(echo "${ID}" | tr '[:upper:]' '[:lower:]')
+                        if [ -f /etc/velinux_version ] || [ "${OS_ID}" = "velinux" ] || dpkg -s velinux-archive-keyring >/dev/null 2>&1; then
+                            OS_ID=velinux
+                        fi
+                        GUEST_OS_NOTE="default for ${OS_ID}"
+                        if [ "${OS_ID}" = "ubuntu" ]; then
+                            RUN_SUITE="guest_AMD_elves"
+                            GUEST_OS="${VERSION_ID}-server.x86_64"
+                            GUEST_OS_NOTE="host Ubuntu version ${VERSION_ID}"
+                        elif [ "${OS_ID}" = "velinux" ]; then
+                            RUN_SUITE="guest_veLinux_elves"
+                            GUEST_OS="26.04-server.x86_64"
+                        elif [ "${OS_ID}" = "openeuler" ]; then
+                            RUN_SUITE="guest_openEuler_elves"
+                            GUEST_OS="26.04-server.x86_64"
+                        elif [ "${OS_ID}" = "opencloudos" ]; then
+                            RUN_SUITE="guest_OpenCloudOS_elves"
+                            GUEST_OS="26.04-server.x86_64"
+                        else
+                            RUN_SUITE="guest_Anolis_elves"
+                            GUEST_OS="26.04-server.x86_64"
+                        fi
+                        if [ -n "${GUEST_OS_OVERRIDE:-}" ]; then
+                            if ! printf '%s' "${GUEST_OS_OVERRIDE}" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+                                echo "ERROR: the GUEST_OS parameter '${GUEST_OS_OVERRIDE}' has characters that are not allowed. Use letters, digits, dot, underscore, and dash only."
+                                exit 1
+                            fi
+                            GUEST_OS="${GUEST_OS_OVERRIDE}"
+                            GUEST_OS_NOTE="Jenkins parameter GUEST_OS"
+                        elif [ "${OS_ID}" = "ubuntu" ]; then
+                            # Ubuntu follows the host version. Stop with a clear error when ELVES has no such variant.
+                            GOS_DIR="$(sudo python3 -c 'import os, virttest; print(os.path.join(os.path.dirname(virttest.__file__), "shared", "cfg", "guest-os"))' 2>/dev/null || true)"
+                            if [ -z "${GOS_DIR}" ] || ! sudo test -d "${GOS_DIR}"; then
+                                echo "WARNING: could not find the virttest guest-os directory, so the guest OS name ${GUEST_OS} was not checked."
+                            elif ! sudo grep -rqF -- "- ${GUEST_OS}:" "${GOS_DIR}" /home/amd/elves/config/guest-os 2>/dev/null; then
+                                echo "ERROR: ELVES has no guest OS variant named '${GUEST_OS}'."
+                                echo "       The name was built from the host Ubuntu version ${VERSION_ID}."
+                                echo "       Add that variant to ELVES, or enter a guest OS name in the GUEST_OS Jenkins parameter."
+                                exit 1
+                            fi
+                        fi
+                        echo "ELVES suite: ${RUN_SUITE}"
+                        echo "Guest OS filter: ${GUEST_OS} (${GUEST_OS_NOTE})"
+                        VIRT_LOG="${WORKSPACE}/${VIRT_LOG_NAME}"
+                        : > "${VIRT_LOG}"
+                        choose_pypi() {
+                            local candidate code candidates
+                            candidates="$(python3 -m pip config get global.index-url 2>/dev/null || true) https://pypi.org/simple https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.cloud.tencent.com/pypi/simple https://repo.huaweicloud.com/repository/pypi/simple"
+                            for candidate in ${candidates}; do
+                                [ -n "${candidate}" ] || continue
+                                code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 8 --max-time 15 "${candidate}/setuptools/" || true)"
+                                case "${code}" in
+                                    200|301|302)
+                                        printf '%s\n' "${candidate}"
+                                        return 0
+                                        ;;
+                                esac
+                            done
+                            return 1
+                        }
+                        PYPI_INDEX="$(choose_pypi)"
+                        if [ -z "${PYPI_INDEX}" ]; then
+                            echo "ERROR: no reachable Python package index."
+                            exit 1
+                        fi
+                        echo "Using Python package index: ${PYPI_INDEX}"
+                        if ! command -v dnsmasq >/dev/null 2>&1; then
+                            if [ "${OS_ID}" = "anolis" ] || [ "${OS_ID}" = "openeuler" ] || [ "${OS_ID}" = "opencloudos" ]; then
+                                sudo dnf install -y dnsmasq
+                            else
+                                sudo apt-get update
+                                sudo apt-get install -y dnsmasq
+                            fi
+                        fi
+                        CREATED_BRIDGE=0
+                        ADDED_ADDR=0
+                        STARTED_DHCP=0
+                        FORWARD_WAS="$(cat /proc/sys/net/ipv4/ip_forward)"
+                        DHCP_PID_FILE=/tmp/elves-virbr0-dnsmasq.pid
+                        stop_guest_net() {
+                            set +e
+                            if [ "${STARTED_DHCP}" = 1 ] && [ -f "${DHCP_PID_FILE}" ]; then
+                                DHCP_PID="$(tr -d '[:space:]' < "${DHCP_PID_FILE}")"
+                                if [ -n "${DHCP_PID}" ]; then
+                                    sudo kill "${DHCP_PID}" 2>/dev/null || true
+                                fi
+                                sudo rm -f "${DHCP_PID_FILE}"
+                                echo "Stopped the ELVES DHCP server."
+                            fi
+                            if [ "${CREATED_BRIDGE}" = 1 ]; then
+                                sudo ip link delete virbr0 2>/dev/null || true
+                                echo "Removed the ELVES bridge virbr0."
+                            elif [ "${ADDED_ADDR}" = 1 ]; then
+                                sudo ip addr del 192.168.122.1/24 dev virbr0 2>/dev/null || true
+                            fi
+                            if [ "${FORWARD_WAS}" = 0 ]; then
+                                sudo sysctl -w net.ipv4.ip_forward=0 >/dev/null || true
+                            fi
+                            return 0
+                        }
+                        trap stop_guest_net EXIT
+                        if ! ip link show virbr0 >/dev/null 2>&1; then
+                            sudo ip link add name virbr0 type bridge
+                            CREATED_BRIDGE=1
+                            echo "Created bridge virbr0."
+                        fi
+                        if ! ip -4 addr show dev virbr0 | grep -q 'inet '; then
+                            sudo ip addr add 192.168.122.1/24 dev virbr0
+                            ADDED_ADDR=1
+                        fi
+                        sudo ip link set virbr0 up
+                        if [ "${FORWARD_WAS}" != 1 ]; then
+                            sudo sysctl -w net.ipv4.ip_forward=1
+                        fi
+                        if ! sudo ss -H -lun 'sport = :67' | grep -q .; then
+                            sudo mkdir -p /var/lib/misc
+                            sudo dnsmasq --conf-file=/dev/null --port=0 \
+                                --interface=virbr0 --bind-interfaces --except-interface=lo \
+                                --dhcp-range=192.168.122.2,192.168.122.254,255.255.255.0,12h \
+                                --dhcp-leasefile=/var/lib/misc/dnsmasq.leases \
+                                --pid-file="${DHCP_PID_FILE}" \
+                                --log-dhcp --log-facility=/tmp/elves-virbr0-dnsmasq.log
+                            STARTED_DHCP=1
+                            echo "Started DHCP on virbr0."
+                        else
+                            echo "DHCP is already listening on port 67."
+                        fi
+                        if ! ip link show virbr0 >/dev/null 2>&1; then
+                            echo "ERROR: bridge virbr0 is not present."
+                            exit 1
+                        fi
+                        cd /home/amd/elves
+                        shopt -s nullglob
+                        STALE_BACKUPS=(data/avocado-vt/images/*.qcow2.backup)
+                        if [ "${#STALE_BACKUPS[@]}" -gt 0 ]; then
+                            sudo rm -f "${STALE_BACKUPS[@]}"
+                            echo "Removed stale Avocado guest image backups so this kernel's image is used."
+                        fi
+                        set +e
+                        sudo PIP_INDEX_URL="${PYPI_INDEX}" python3 ./avocado-setup.py \
+                            --nrunner \
+                            --vt qemu \
+                            --run-suite "${RUN_SUITE}" \
+                            --guest-os "${GUEST_OS}" \
+                            --no-download \
+                            2>&1 | tee "${VIRT_LOG}"
+                        ELVES_EXIT=${PIPESTATUS[0]}
+                        set -e
+                        echo "ELVES exit code: ${ELVES_EXIT}"
+                        exit "${ELVES_EXIT}"
+                    '''
+                }
+            }
+        }
+    }
+
+    stage(virtLogName) {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_SLOT=${side}",
+                "VIRT_LOG_NAME=${virtLog}"
+            ]) {
+                sh '''#!/bin/bash
+                    if [ "$(id -u)" -eq 0 ]; then
+                        sudo() {
+                            while [ "$#" -gt 0 ]; do
+                                case "$1" in
+                                    *=*)
+                                        export "$1"
+                                        shift
+                                        ;;
+                                    -*)
+                                        shift
+                                        ;;
+                                    *)
+                                        break
+                                        ;;
+                                esac
+                            done
+                            "$@"
+                        }
+                    fi
+                    set -e
+                    VIRT_LOG="${WORKSPACE}/${VIRT_LOG_NAME}"
+                    if [ ! -f "${VIRT_LOG}" ]; then
+                        echo "ERROR: ${VIRT_LOG} was not created."
+                        exit 1
+                    fi
+                    echo "======================================"
+                    echo "            ${VIRT_LOG_NAME}"
+                    echo "======================================"
+                    cat "${VIRT_LOG}"
+                '''
+                archiveArtifacts artifacts: "${bootLog},${virtLog}", fingerprint: true, allowEmptyArchive: true
+            }
+        }
+    }
+
+    stage("${kernelTitle} Excel Report") {
+        node(params.NODE) {
+            withEnv([
+                "KERNEL_SLOT=${side}",
+                "REPORT_SIDE=${side}",
+                "VIRT_LOG_NAME=${virtLog}",
+                "REPORT_NAME=${report}"
+            ]) {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    sh '''#!/bin/bash
+                        if [ "$(id -u)" -eq 0 ]; then
+                            sudo() {
+                                while [ "$#" -gt 0 ]; do
+                                    case "$1" in
+                                        *=*)
+                                            export "$1"
+                                            shift
+                                            ;;
+                                        -*)
+                                            shift
+                                            ;;
+                                        *)
+                                            break
+                                            ;;
+                                    esac
+                                done
+                                "$@"
+                            }
+                        fi
+                        set -e
+                        TEMPLATE="/home/amd/elves_excel/Virtualization_Template.xlsx"
+                        REPORT="${WORKSPACE}/${REPORT_NAME}"
+                        VIRT_LOG="${WORKSPACE}/${VIRT_LOG_NAME}"
+                        UNAME_FILE="${WORKSPACE}/${KERNEL_SLOT}_running-kernel.txt"
+                        if [ ! -f "${TEMPLATE}" ]; then
+                            echo "ERROR: workbook not found: ${TEMPLATE}"
+                            exit 1
+                        fi
+                        if [ ! -f "${VIRT_LOG}" ]; then
+                            echo "ERROR: log not found: ${VIRT_LOG}"
+                            exit 1
+                        fi
+                        if [ -f "${UNAME_FILE}" ]; then
+                            UNAME_R="$(tr -d '[:space:]' < "${UNAME_FILE}")"
+                        else
+                            UNAME_R="$(uname -r)"
+                        fi
+                        export TEMPLATE REPORT VIRT_LOG UNAME_R REPORT_SIDE
+                        python3 - <<'PY'
+import os
+import zipfile
+from io import BytesIO
+from pathlib import Path
+
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+import re
+
+FIRST_DATA_ROW = 2
+TEST_TYPE = "virtualization testcases"
+SIDE = os.environ["REPORT_SIDE"]
+LAST_COL = 12
+if SIDE == "base":
+    RESULT_COL, TIME_COL, REASON_COL = 5, 6, 7
+else:
+    RESULT_COL, TIME_COL, REASON_COL = 9, 10, 11
+
+RESULT_LINE = re.compile(
+    r"^[ \t]*[(]([0-9]+)/[0-9]+[)][ \t]+([^ \t]+):[ \t]+"
+    r"(PASS|FAIL|ERROR|CANCEL|SKIP|WARN|INTERRUPTED)"
+    r"(?::[ \t]*(.*?))?[ \t]+[(]([0-9]+(?:[.][0-9]+)?)[ \t]*s[)][ \t]*$"
+)
+NAME_PREFIXES = ("type_specific.", "io-github-autotest-qemu.")
+STATUS_COLOR = {
+    "PASS": "C6EFCE",
+    "FAIL": "FFC7CE",
+    "ERROR": "FFC7CE",
+    "INTERRUPTED": "FFC7CE",
+    "CANCEL": "FFFF00",
+    "WARN": "FCE4D6",
+    "SKIP": "D9E1F2",
+}
+THIN = Border(
+    left=Side(style="thin"), right=Side(style="thin"),
+    top=Side(style="thin"), bottom=Side(style="thin"),
+)
+WRAP = Alignment(wrap_text=True, vertical="center")
+CENTER = Alignment(wrap_text=True, vertical="center", horizontal="center")
+TEXT = Font(name="Calibri")
+RESULT_FONT = Font(name="Calibri", bold=True)
+
+def parse_results(log_path):
+    results = []
+    for line in Path(log_path).read_text(errors="replace").splitlines():
+        match = RESULT_LINE.match(line)
+        if match:
+            number, test, status, reason, seconds = match.groups()
+            results.append((int(number), test, status, (reason or "").strip(), float(seconds)))
+    results.sort(key=lambda item: item[0])
+    return results
+
+def feature_of(test):
+    name = test
+    for prefix in NAME_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name.split(".", 1)[0]
+
+def header_name(release):
+    name = release[:-1] if release.endswith("+") else release
+    for suffix in ("-base", "-upstream"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+def repair_excel_links(path):
+    source = BytesIO(Path(path).read_bytes())
+    output = BytesIO()
+    with zipfile.ZipFile(source, "r") as zin, zipfile.ZipFile(output, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/_rels/workbook.xml.rels":
+                data = data.replace(b'Target="/xl/', b'Target="')
+            zout.writestr(item, data)
+    Path(path).write_bytes(output.getvalue())
+
+def detect_sheet():
+    family = model = None
+    for line in Path("/proc/cpuinfo").read_text().splitlines():
+        key, _, value = line.partition(":")
+        key = key.strip()
+        if key == "cpu family" and family is None:
+            family = int(value)
+        elif key == "model" and model is None:
+            model = int(value)
+    if family == 26:
+        return "Turin"
+    if family == 25 and model is not None:
+        return "Milan" if model < 0x10 else "Genoa"
+    return None
+
+def clear_data_rows(ws):
+    for merged in list(ws.merged_cells.ranges):
+        if merged.max_row >= FIRST_DATA_ROW:
+            ws.unmerge_cells(str(merged))
+    if ws.max_row >= FIRST_DATA_ROW:
+        ws.delete_rows(FIRST_DATA_ROW, ws.max_row - FIRST_DATA_ROW + 1)
+
+def paint_row(ws, row):
+    for col in range(1, LAST_COL + 1):
+        cell = ws.cell(row, col)
+        cell.border = THIN
+        cell.font = TEXT
+        cell.alignment = CENTER if col in (1, 2, 3, RESULT_COL, TIME_COL) else WRAP
+
+def write_result(ws, row, status, reason, elapsed):
+    result = ws.cell(row, RESULT_COL, status)
+    result.font = RESULT_FONT
+    result.alignment = CENTER
+    result.fill = PatternFill("solid", fgColor=STATUS_COLOR.get(status, "FFFFFF"))
+    result.border = THIN
+    time_cell = ws.cell(row, TIME_COL, elapsed)
+    time_cell.font = TEXT
+    time_cell.alignment = CENTER
+    time_cell.border = THIN
+    time_cell.number_format = "0.00"
+    if reason:
+        reason_cell = ws.cell(row, REASON_COL, reason)
+        reason_cell.font = TEXT
+        reason_cell.alignment = WRAP
+        reason_cell.border = THIN
+
+rows = parse_results(os.environ["VIRT_LOG"])
+if not rows:
+    raise SystemExit("ERROR: no test results found in the virtualization log")
+
+uname_r = header_name(os.environ["UNAME_R"])
+report_path = os.environ["REPORT"]
+if SIDE == "upstream" and os.path.isfile(report_path):
+    workbook = openpyxl.load_workbook(report_path)
+    fresh = False
+else:
+    workbook = openpyxl.load_workbook(os.environ["TEMPLATE"])
+    fresh = True
+
+sheet = detect_sheet()
+if sheet not in workbook.sheetnames:
+    raise SystemExit("ERROR: sheet %r not found; sheets are %s" % (sheet, workbook.sheetnames))
+ws = workbook[sheet]
+ws.cell(1, RESULT_COL).value = uname_r
+ws.column_dimensions[get_column_letter(RESULT_COL)].width = max(len(uname_r) + 2, 12)
+
+if fresh:
+    if SIDE == "base":
+        ws.cell(1, 9).value = None
+    clear_data_rows(ws)
+    previous = None
+    for offset, (_, test, status, reason, elapsed) in enumerate(rows):
+        row = FIRST_DATA_ROW + offset
+        paint_row(ws, row)
+        if offset == 0:
+            ws.cell(row, 1, TEST_TYPE)
+        feature = feature_of(test)
+        if feature != previous:
+            ws.cell(row, 2, feature)
+            previous = feature
+        ws.cell(row, 3, offset + 1)
+        ws.cell(row, 4, test)
+        write_result(ws, row, status, reason, elapsed)
+    last = FIRST_DATA_ROW + len(rows) - 1
+    if last > FIRST_DATA_ROW:
+        ws.merge_cells(start_row=FIRST_DATA_ROW, start_column=1, end_row=last, end_column=1)
+        start = FIRST_DATA_ROW
+        for row in range(FIRST_DATA_ROW + 1, last + 2):
+            if row > last or ws.cell(row, 2).value is not None:
+                if row - 1 > start:
+                    ws.merge_cells(start_row=start, start_column=2, end_row=row - 1, end_column=2)
+                start = row
+else:
+    index = {}
+    for row in range(FIRST_DATA_ROW, ws.max_row + 1):
+        name = ws.cell(row, 4).value
+        if name:
+            index[str(name)] = row
+    previous = None
+    for offset, (_, test, status, reason, elapsed) in enumerate(rows):
+        row = index.get(test)
+        if row is None:
+            row = ws.max_row + 1
+            paint_row(ws, row)
+            feature = feature_of(test)
+            if feature != previous:
+                ws.cell(row, 2, feature)
+            ws.cell(row, 3, row - FIRST_DATA_ROW + 1)
+            ws.cell(row, 4, test)
+            index[test] = row
+        previous = feature_of(test)
+        write_result(ws, row, status, reason, elapsed)
+    last = ws.max_row
+    type_merge = None
+    for merged in list(ws.merged_cells.ranges):
+        if merged.min_col == 1 and merged.max_col == 1 and merged.min_row == FIRST_DATA_ROW:
+            type_merge = merged
+            break
+    if type_merge is not None and type_merge.max_row < last:
+        ws.unmerge_cells(str(type_merge))
+        ws.merge_cells(start_row=FIRST_DATA_ROW, start_column=1, end_row=last, end_column=1)
+        if ws.cell(FIRST_DATA_ROW, 1).value is None:
+            ws.cell(FIRST_DATA_ROW, 1, TEST_TYPE)
+
+workbook.save(report_path)
+repair_excel_links(report_path)
+print("Sheet: %s" % sheet)
+print("Header: %s" % uname_r)
+print("Rows: %d" % len(rows))
+print("Saved: %s" % report_path)
+PY
+                    '''
+                }
+                archiveArtifacts artifacts: "${report},${bootLog},${virtLog}", fingerprint: true, allowEmptyArchive: true
+            }
+        }
+    }
+}

@@ -1,0 +1,410 @@
+diff --git a/create_guest_image.sh b/create_guest_image.sh
+index 8a407e2e0cf5..97f2c9577505 100755
+--- a/create_guest_image.sh
++++ b/create_guest_image.sh
+@@ -1,6 +1,7 @@
+ #!/bin/bash
+ 
+ default_image_url="https://cloud-images.ubuntu.com/resolute/20260823/resolute-server-cloudimg-amd64.img"
++velinux_iso_url="https://repo.openve.cn/iso/2.2/amd64/6.6.122.ve.3/velinux-2.2-6.6.122.ve.3-amd64-NETINST-1.iso"
+ image_source=""
+ image_mode=""
+ disk_size="10G"
+@@ -40,6 +41,13 @@ install_prereq() {
+             sudo apt-get update
+             sudo apt-get install -y libguestfs-tools seabios qemu-utils qemu-system-x86
+             ;;
++        debian|velinux)
++            echo "Installing required packages on $OS"
++            sudo apt-get update &&
++                sudo apt-get install -y \
++                    libguestfs-tools seabios qemu-utils qemu-system-x86 \
++                    ovmf xorriso cpio gzip curl coreutils ca-certificates
++            ;;
+         rhel|centos)
+             echo "Installing required packages on RHEL/CentOS"
+             sudo yum install -y guestfs-tools seabios qemu-img qemu-kvm
+@@ -56,6 +64,326 @@ install_prereq() {
+     fi
+ }
+ 
++velinux_download_file() {
++    local url="$1" destination="$2"
++    local host ip addresses attempt
++
++    host="${url#https://}"
++    host="${host%%/*}"
++
++    for attempt in 1 2 3; do
++        echo "Download attempt $attempt: $url"
++
++        if curl -4fL --connect-timeout 10 \
++            --speed-limit 1024 --speed-time 60 \
++            -o "$destination" "$url"; then
++            return 0
++        fi
++
++        addresses=$({ getent ahostsv4 "$host"; if [ "$host" = repo.openve.cn ]; then printf '%s\n' 139.177.248.226 71.18.133.176; fi; } |
++            awk '!seen[$1]++ {print $1}')
++
++        for ip in $addresses; do
++            echo "Retrying through $ip"
++            if curl -4fL --connect-timeout 10 \
++                --speed-limit 1024 --speed-time 60 \
++                --resolve "$host:443:$ip" \
++                -o "$destination" "$url"; then
++                return 0
++            fi
++        done
++    done
++
++    rm -f -- "$destination"
++    echo "Download failed: $url" >&2
++    return 1
++}
++
++velinux_download_iso() {
++    local iso_url="$1" download_dir="$2"
++    local iso_name checksum_file checksum_line
++
++    iso_name=$(basename -- "$iso_url")
++    mkdir -p "$download_dir" || return 1
++
++    velinux_iso_file="$download_dir/$iso_name"
++    checksum_file="$download_dir/SHA256SUMS"
++
++    echo "Downloading veLinux installer ISO"
++    velinux_download_file "$iso_url" \
++        "${velinux_iso_file}.part" || return 1
++    mv -- "${velinux_iso_file}.part" "$velinux_iso_file" || return 1
++
++    echo "Downloading veLinux checksums"
++    velinux_download_file "${iso_url%/*}/SHA256SUMS" \
++        "$checksum_file" || return 1
++
++    checksum_line=$(awk -v name="$iso_name" '
++        {
++            filename = $2
++            sub(/^\*/, "", filename)
++            sub(/^\.\//, "", filename)
++            if (filename == name)
++                print $1 "  " name
++        }
++    ' "$checksum_file") || return 1
++
++    if [ -z "$checksum_line" ]; then
++        echo "No checksum found for $iso_name" >&2
++        return 1
++    fi
++
++    if ! (
++        cd "$download_dir" &&
++        printf '%s\n' "$checksum_line" | sha256sum --check -
++    ); then
++        echo "veLinux ISO checksum verification failed." >&2
++        return 1
++    fi
++}
++
++velinux_write_preseed() {
++    local work="$1" root_password="$2"
++
++    cat > "$work/preseed.cfg" << EOF
++d-i debian-installer/locale string en_US.UTF-8
++d-i keyboard-configuration/xkb-keymap select us
++d-i netcfg/choose_interface select auto
++d-i netcfg/get_hostname string velinux
++d-i netcfg/get_domain string local
++
++d-i clock-setup/utc boolean true
++d-i time/zone string UTC
++d-i clock-setup/ntp boolean false
++
++d-i passwd/root-login boolean true
++d-i passwd/root-password password ${root_password}
++d-i passwd/root-password-again password ${root_password}
++d-i passwd/make-user boolean false
++
++d-i preseed/early_command string test -d /sys/firmware/efi
++d-i partman-auto/disk string /dev/vda
++d-i partman-auto/method string regular
++d-i partman-partitioning/choose_label select gpt
++d-i partman-partitioning/default_label string gpt
++d-i partman-auto/choose_recipe select elves-uefi
++d-i partman-auto/expert_recipe string elves-uefi :: 538 538 538 free \$iflabel{ gpt } method{ efi } format{ } . 1024 1024 1024 linux-swap method{ swap } format{ } . 2048 10000 -1 ext4 method{ format } format{ } use_filesystem{ } filesystem{ ext4 } mountpoint{ / } .
++d-i partman-md/device_remove_md boolean true
++d-i partman-lvm/device_remove_lvm boolean true
++d-i partman-partitioning/confirm_write_new_label boolean true
++d-i partman/choose_partition select finish
++d-i partman/confirm boolean true
++d-i partman/confirm_nooverwrite boolean true
++
++d-i base-installer/kernel/image string linux-image-amd64
++d-i apt-setup/use_mirror boolean false
++d-i apt-setup/cdrom/set-first boolean false
++d-i apt-setup/cdrom/set-next boolean false
++d-i apt-setup/cdrom/set-failed boolean false
++d-i apt-setup/services-select multiselect
++tasksel tasksel/first multiselect
++d-i pkgsel/include string openssh-server ca-certificates grub-efi-amd64-bin
++d-i pkgsel/upgrade select none
++popularity-contest popularity-contest/participate boolean false
++
++d-i grub-installer/only_debian boolean true
++d-i grub-installer/bootdev string /dev/vda
++d-i preseed/late_command string /preseed-late.sh
++d-i finish-install/reboot_in_progress note
++d-i debian-installer/exit/poweroff boolean true
++EOF
++}
++
++velinux_write_late_script() {
++    local work="$1"
++
++    cat > "$work/preseed-late.sh" << 'EOF'
++#!/bin/sh
++set -eu
++
++printf 'velinux\n' > /target/etc/hostname
++sed -i '/127.0.1.1/d' /target/etc/hosts
++printf '127.0.1.1\tvelinux\n' >> /target/etc/hosts
++
++mkdir -p /target/etc/ssh/sshd_config.d
++printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' \
++    > /target/etc/ssh/sshd_config.d/00-elves.conf
++sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' \
++    /target/etc/ssh/sshd_config
++sed -i 's/^#*PasswordAuthentication.*/PasswordAuthentication yes/' \
++    /target/etc/ssh/sshd_config
++
++printf 'deb https://repo.openve.cn lyra main\n' \
++    > /target/etc/apt/sources.list
++mkdir -p /target/etc/apt/apt.conf.d
++printf 'Acquire::ForceIPv4 "true";\n' \
++    > /target/etc/apt/apt.conf.d/99force-ipv4
++
++mkdir -p /target/etc/systemd/network
++cat > /target/etc/systemd/network/10-elves-dhcp.network << 'NET'
++[Match]
++Name=en* eth*
++
++[Network]
++DHCP=ipv4
++NET
++
++printf 'auto lo\niface lo inet loopback\n' \
++    > /target/etc/network/interfaces
++in-target systemctl enable systemd-networkd
++
++if ! grep -q '^GRUB_CMDLINE_LINUX=' /target/etc/default/grub; then
++    printf 'GRUB_CMDLINE_LINUX=""\n' >> /target/etc/default/grub
++fi
++sed -i 's|^GRUB_CMDLINE_LINUX="|GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200n8 |' \
++    /target/etc/default/grub
++
++sed -i '/^GRUB_TERMINAL=/d; /^GRUB_SERIAL_COMMAND=/d' \
++    /target/etc/default/grub
++cat >> /target/etc/default/grub << 'GRUB'
++GRUB_TERMINAL="console serial"
++GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=0 --word=8 --parity=no --stop=1"
++GRUB
++
++test -d /sys/firmware/efi
++grep -qs ' /target/boot/efi ' /proc/mounts
++in-target grub-install --target=x86_64-efi \
++    --efi-directory=/boot/efi \
++    --bootloader-id=velinux \
++    --removable --no-nvram
++test -s /target/boot/efi/EFI/BOOT/BOOTX64.EFI
++
++in-target update-grub
++in-target systemctl enable serial-getty@ttyS0.service
++in-target systemctl enable ssh
++
++printf 'velinux-uefi\n' > /target/etc/elves-image-installed
++EOF
++}
++
++create_velinux_image() (
++    local iso_url="$1" disk_size="$2" root_password="$3" output="$4"
++    local firmware="/usr/share/ovmf/OVMF.fd"
++    local tool work disk_tmp
++    local install_log="${output}.install.log"
++    local -a required_tools=(
++        qemu-system-x86_64 qemu-img curl xorriso cpio gzip
++        sha256sum timeout virt-cat virt-ls find grep getent awk
++    )
++    local -a missing_tools=()
++
++    umask 077
++    set -o pipefail
++
++    if [ "$EUID" -ne 0 ]; then
++        echo "Run image creation with sudo." >&2
++        exit 1
++    fi
++
++    for tool in "${required_tools[@]}"; do
++        command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
++    done
++
++    if [ "${#missing_tools[@]}" -gt 0 ] || [ ! -r "$firmware" ]; then
++        echo "Installing veLinux installer prerequisites."
++        detect_os
++        install_prereq || exit 1
++    fi
++
++    for tool in "${required_tools[@]}"; do
++        command -v "$tool" >/dev/null 2>&1 || {
++            echo "Missing installer dependency: $tool" >&2
++            exit 1
++        }
++    done
++
++    [ -r "$firmware" ] || {
++        echo "Missing firmware: $firmware" >&2
++        exit 1
++    }
++
++    [ -r /dev/kvm ] && [ -w /dev/kvm ] || {
++        echo "KVM access is required." >&2
++        exit 1
++    }
++
++    case "$root_password" in
++        *$'\n'*|*$'\r'*)
++            echo "Guest password must not contain newlines." >&2
++            exit 1
++            ;;
++    esac
++
++    work=$(mktemp -d) || exit 1
++    disk_tmp=$(mktemp "${output}.XXXXXX") || {
++        rm -rf -- "$work"
++        exit 1
++    }
++    trap 'rm -rf -- "$work"; rm -f -- "$disk_tmp"' EXIT
++
++    velinux_download_iso "$iso_url" "$work/downloads" || exit 1
++
++    mkdir -p "$work/iso" "$work/initrd" || exit 1
++    xorriso -osirrox on -indev "$velinux_iso_file" \
++        -extract /install.amd "$work/iso/install.amd" || exit 1
++    cp "$work/iso/install.amd/vmlinuz" "$work/vmlinuz" || exit 1
++
++    if ! gzip -dc "$work/iso/install.amd/initrd.gz" |
++        (cd "$work/initrd" && cpio -id --quiet --no-absolute-filenames); then
++        echo "Failed to unpack installer initrd." >&2
++        exit 1
++    fi
++
++    velinux_write_preseed "$work" "$root_password" || exit 1
++    velinux_write_late_script "$work" || exit 1
++
++    cp "$work/preseed.cfg" "$work/preseed-late.sh" "$work/initrd/" || exit 1
++    chmod 755 "$work/initrd/preseed-late.sh" || exit 1
++
++    if ! (
++        cd "$work/initrd" &&
++        find . -print0 | cpio --null -o -H newc --quiet | gzip -1
++    ) > "$work/initrd-preseed.gz"; then
++        echo "Failed to build installer initrd." >&2
++        exit 1
++    fi
++
++    qemu-img create -f qcow2 "$disk_tmp" "$disk_size" || exit 1
++
++    echo "Installing veLinux with UEFI; serial log: $install_log"
++
++    if ! timeout --foreground 45m qemu-system-x86_64 \
++        -enable-kvm -machine q35 -cpu host -m 2048 -smp 2 \
++        -bios "$firmware" -no-reboot -display none \
++        -drive "file=$disk_tmp,if=virtio,format=qcow2" \
++        -drive "file=$velinux_iso_file,media=cdrom,readonly=on,if=ide" \
++        -kernel "$work/vmlinuz" -initrd "$work/initrd-preseed.gz" \
++        -append "console=ttyS0,115200n8 auto=true priority=critical preseed/file=/preseed.cfg --- console=ttyS0,115200n8" \
++        -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
++        -serial "file:$install_log" > "${install_log}.qemu" 2>&1; then
++        echo "Installation failed or timed out." >&2
++        echo "Check $install_log and ${install_log}.qemu" >&2
++        exit 1
++    fi
++
++    if ! LIBGUESTFS_BACKEND=direct virt-cat \
++        -a "$disk_tmp" /etc/elves-image-installed |
++        grep -qx 'velinux-uefi'; then
++        echo "Installer did not complete. Check $install_log" >&2
++        exit 1
++    fi
++
++    if ! LIBGUESTFS_BACKEND=direct virt-ls \
++        -a "$disk_tmp" /boot/efi/EFI/BOOT |
++        grep -qx 'BOOTX64.EFI'; then
++        echo "EFI fallback loader is missing. Check $install_log" >&2
++        exit 1
++    fi
++
++    mv -f -- "$disk_tmp" "$output" || exit 1
++    echo "veLinux UEFI installation completed: $output"
++)
++
+ missing_bins=()
+ for bin in virt-customize qemu-img; do
+     if ! command -v "$bin" >/dev/null 2>&1; then
+@@ -101,11 +429,26 @@ while [[ $# -gt 0 ]]; do
+     esac
+ done
+ if [ -z "$image_source" ]; then
+-    image_source="$default_image_url"
+-    image_mode="url"
++    detect_os
++    if [ "$OS" = "velinux" ] || [ "$OS" = "debian" ]; then
++        image_source="$velinux_iso_url"
++        image_mode="velinux-iso"
++    else
++        image_source="$default_image_url"
++        image_mode="url"
++    fi
+ fi
+ 
+-if [ "$image_mode" = "url" ]; then
++if [ "$image_mode" = "velinux-iso" ]; then
++    image_file="$PWD/veLinux-2.2-guest-x86_64.qcow2"
++
++    create_velinux_image \
++        "$image_source" \
++        "$disk_size" \
++        "$guest_root_password" \
++        "$image_file" || exit 1
++
++elif [ "$image_mode" = "url" ]; then
+     image_url="$image_source"
+     image_file=$(basename "$image_url")
+     echo "Downloading image from $image_url"
+@@ -167,6 +510,7 @@ fi
+ case "$(printf '%s' "$GUEST_ID" | tr '[:upper:]' '[:lower:]')" in
+     rhel|centos|rocky|almalinux|ol|fedora|openeuler) GUEST_FAMILY="rhel" ;;
+     ubuntu|debian) GUEST_FAMILY="ubuntu" ;;
++    velinux) GUEST_FAMILY="velinux" ;;
+     *)
+         _guest_id_like_rhel=0
+         for _guest_id_like_word in $GUEST_ID_LIKE; do
+@@ -368,7 +712,17 @@ detect_root_layout
+ echo "Detected guest OS family: $GUEST_FAMILY (ID=$GUEST_ID)"
+ echo "Customizing image with virt-customize:"
+ 
+-if [ "$GUEST_FAMILY" = "rhel" ]; then
++if [ "$GUEST_FAMILY" = "velinux" ]; then
++    virt-customize -a "$image_file" \
++        --password-crypto sha512 \
++        --root-password "password:${guest_root_password}" \
++        --run-command 'mkdir -p /etc/apt/apt.conf.d; printf "Acquire::ForceIPv4 \"true\";\n" > /etc/apt/apt.conf.d/99force-ipv4' \
++        --run-command ' set -e; hosts_backup=$(mktemp); cp /etc/hosts "$hosts_backup"; trap '"'"'cat "$hosts_backup" > /etc/hosts; rm -f "$hosts_backup"'"'"' EXIT; for repo_ip in 139.177.248.226 71.18.133.176; do echo "Trying temporary veLinux repository endpoint: $repo_ip"; cat "$hosts_backup" > /etc/hosts; printf '"'"'\n%s repo.openve.cn\n'"'"' "$repo_ip" >> /etc/hosts; if apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=20 -o APT::Update::Error-Mode=any update && apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=20 install -y openssh-server cloud-guest-utils; then exit 0; fi; done; echo "All temporary veLinux repository endpoints failed" >&2; exit 1' \
++        --run-command "$disk_resize_cmd" \
++        --run-command 'ssh-keygen -A' \
++        --run-command 'systemctl enable ssh'
++    rc=$?
++elif [ "$GUEST_FAMILY" = "rhel" ]; then
+     virt-customize -a "$image_file" \
+         --root-password "password:${guest_root_password}" \
+         --run-command '[ -f /etc/securetty ] && { grep -qxF ttyS0 /etc/securetty || echo ttyS0 >> /etc/securetty; }; true' \
